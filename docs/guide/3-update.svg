@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 1034" width="1280" height="1034" font-family="Segoe UI, system-ui, sans-serif">
+  <defs>
+    <symbol id="pic" viewBox="0 0 60 60"><rect width="60" height="60" rx="9" fill="currentColor"/><circle cx="43" cy="17" r="7" fill="#fff" opacity=".85"/><path d="M0 51 19 28 31 41 39 33 60 53V51a9 9 0 0 1-9 9H9a9 9 0 0 1-9-9z" fill="#fff" opacity=".6"/></symbol>
+    <symbol id="slot" viewBox="0 0 60 60"><rect x="1" y="1" width="58" height="58" rx="9" fill="none" stroke="#c4cbd6" stroke-width="2" stroke-dasharray="5 4"/></symbol>
+    <symbol id="dir" viewBox="0 0 24 20"><path d="M1 3a2 2 0 0 1 2-2h6l2 3h10a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2z" fill="#f5b83d"/><path d="M1 7h22v10a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2z" fill="#ffcf5c"/></symbol>
+    <marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0 10 5 0 10z" fill="#e60023"/></marker>
+    <style>
+      .card{fill:#fff;stroke:#e5e7eb}
+      .num{font-size:17px;font-weight:700;fill:#fff}
+      .h{font-size:23px;font-weight:700;fill:#1f2328}
+      .t{font-size:17px;fill:#374151}
+      .b{font-weight:700;fill:#1f2328}
+      .lbl{font-size:15px;fill:#374151;text-anchor:middle;font-family:Consolas,"Cascadia Mono",monospace}
+      .dirt{font-size:15px;fill:#6b7280}
+      .new{font-size:12px;font-weight:700;fill:#fff}
+      .go{fill:none;stroke:#e60023;stroke-width:2.5;stroke-dasharray:6 5}
+    </style>
+  </defs>
+  <rect width="1280" height="1034" fill="#fbfaf8"/>
+  <rect width="1280" height="96" fill="#e60023"/>
+  <text x="56" y="58" fill="#fff" font-size="32" font-weight="700">Что будет, когда вы обновите доску</text>
+  <text x="58" y="82" fill="#ffd9de" font-size="16">Кнопка «Обновить» во вкладке «Мои доски» — или просто скачайте ту же доску ещё раз</text>
+
+  <!-- 1 -->
+  <rect class="card" x="56" y="120" width="1168" height="176" rx="16"/>
+  <circle cx="98" cy="160" r="18" fill="#e60023"/><text class="num" x="92" y="166">1</text>
+  <text class="h" x="128" y="168">Вы скачали доску</text>
+  <text class="t" x="80" y="208">Каждый пин — отдельный файл.</text>
+  <text class="t" x="80" y="234">Самый старый пин — <tspan class="b">номер 1</tspan>,</text>
+  <text class="t" x="80" y="260">дальше по порядку.</text>
+  <use href="#dir" x="560" y="140" width="22" height="18"/><text class="dirt" x="590" y="155">_пины</text>
+  <use href="#pic" x="560" y="170" width="76" height="76" color="#f4a6b0"/><text class="lbl" x="598" y="272">0001</text>
+  <use href="#pic" x="656" y="170" width="76" height="76" color="#8ec5e8"/><text class="lbl" x="694" y="272">0002</text>
+  <use href="#pic" x="752" y="170" width="76" height="76" color="#a8d8a0"/><text class="lbl" x="790" y="272">0003</text>
+
+  <!-- 2 -->
+  <rect class="card" x="56" y="312" width="1168" height="176" rx="16"/>
+  <circle cx="98" cy="352" r="18" fill="#e60023"/><text class="num" x="92" y="358">2</text>
+  <text class="h" x="128" y="360">На доске появились новые пины</text>
+  <text class="t" x="80" y="400">Скачаются <tspan class="b">только новые</tspan> — 4 и 5.</text>
+  <text class="t" x="80" y="426">Старые файлы остаются</text>
+  <text class="t" x="80" y="452">как были, их номера не меняются.</text>
+  <use href="#dir" x="560" y="332" width="22" height="18"/><text class="dirt" x="590" y="347">_пины</text>
+  <use href="#pic" x="560" y="362" width="76" height="76" color="#f4a6b0"/><text class="lbl" x="598" y="464">0001</text>
+  <use href="#pic" x="656" y="362" width="76" height="76" color="#8ec5e8"/><text class="lbl" x="694" y="464">0002</text>
+  <use href="#pic" x="752" y="362" width="76" height="76" color="#a8d8a0"/><text class="lbl" x="790" y="464">0003</text>
+  <rect x="844" y="358" width="180" height="116" rx="12" fill="#e7f7ec"/>
+  <use href="#pic" x="848" y="362" width="76" height="76" color="#f7c873"/><text class="lbl" x="886" y="464">0004</text>
+  <use href="#pic" x="944" y="362" width="76" height="76" color="#c3a6f0"/><text class="lbl" x="982" y="464">0005</text>
+  <rect x="1032" y="398" width="66" height="24" rx="12" fill="#1f9d55"/><text class="new" x="1043" y="415">НОВЫЕ</text>
+
+  <!-- 3 -->
+  <rect class="card" x="56" y="504" width="1168" height="230" rx="16"/>
+  <circle cx="98" cy="544" r="18" fill="#e60023"/><text class="num" x="92" y="550">3</text>
+  <text class="h" x="128" y="552">Пин удалили с доски</text>
+  <text class="t" x="80" y="592">Его файл переедет в папку</text>
+  <text class="t" x="80" y="618">«_убраны с доски» — мы его не удаляем.</text>
+  <text class="t" x="80" y="652"><tspan class="b">Остальные файлы не трогаются:</tspan></text>
+  <text class="t" x="80" y="678">номер 2 просто пропадает, и всё.</text>
+  <text x="80" y="708" style="font-size:14px;fill:#6b7280">Нужны номера подряд? Выключите</text>
+  <text x="80" y="726" style="font-size:14px;fill:#6b7280">«Оставлять пропуски» в настройках.</text>
+  <use href="#dir" x="560" y="548" width="22" height="18"/><text class="dirt" x="590" y="563">_пины</text>
+  <use href="#pic" x="560" y="578" width="76" height="76" color="#f4a6b0"/><text class="lbl" x="598" y="680">0001</text>
+  <use href="#slot" x="656" y="578" width="76" height="76"/><text class="lbl" x="694" y="680" fill="#9ca3af">—</text>
+  <use href="#pic" x="752" y="578" width="76" height="76" color="#a8d8a0"/><text class="lbl" x="790" y="680">0003</text>
+  <use href="#pic" x="848" y="578" width="76" height="76" color="#f7c873"/><text class="lbl" x="886" y="680">0004</text>
+  <use href="#pic" x="944" y="578" width="76" height="76" color="#c3a6f0"/><text class="lbl" x="982" y="680">0005</text>
+  <path class="go" d="M694 574 C 700 520, 1080 520, 1112 566" marker-end="url(#a)"/>
+  <rect x="1052" y="566" width="148" height="122" rx="12" fill="#fdecee"/>
+  <use href="#dir" x="1060" y="577" width="18" height="15"/><text class="dirt" x="1083" y="590" font-size="12.5">_убраны с доски</text>
+  <use href="#pic" x="1092" y="600" width="66" height="66" color="#8ec5e8"/><text class="lbl" x="1125" y="682" font-size="13">0002</text>
+
+  <g transform="translate(0 24)">
+  <!-- 4 -->
+  <rect class="card" x="56" y="720" width="1168" height="176" rx="16"/>
+  <circle cx="98" cy="760" r="18" fill="#e60023"/><text class="num" x="92" y="766">4</text>
+  <text class="h" x="128" y="768">Пин перенесли в раздел</text>
+  <text class="t" x="80" y="808">Файл переедет в папку раздела.</text>
+  <text class="t" x="80" y="834">Скачивать заново не нужно.</text>
+  <use href="#dir" x="560" y="740" width="22" height="18"/><text class="dirt" x="590" y="755">_пины</text>
+  <use href="#pic" x="560" y="770" width="76" height="76" color="#f4a6b0"/><text class="lbl" x="598" y="872">0001</text>
+  <use href="#pic" x="656" y="770" width="76" height="76" color="#a8d8a0"/><text class="lbl" x="694" y="872">0003</text>
+  <use href="#slot" x="752" y="770" width="76" height="76"/><text class="lbl" x="790" y="872" fill="#9ca3af">—</text>
+  <use href="#pic" x="848" y="770" width="76" height="76" color="#c3a6f0"/><text class="lbl" x="886" y="872">0005</text>
+  <path class="go" d="M790 766 C 800 720, 1080 720, 1112 762" marker-end="url(#a)"/>
+  <rect x="1012" y="762" width="188" height="122" rx="12" fill="#fff6dc"/>
+  <use href="#dir" x="1024" y="772" width="20" height="16"/><text class="dirt" x="1050" y="786" font-size="13">1 Раздел › _пины</text>
+  <use href="#pic" x="1072" y="796" width="66" height="66" color="#f7c873"/><text class="lbl" x="1105" y="878" font-size="13">0001</text>
+
+  <!-- если не все пины -->
+  <rect x="56" y="912" width="1168" height="76" rx="14" fill="#fff8e6" stroke="#f5d68a"/>
+  <text x="80" y="944" font-size="17" font-weight="700" fill="#8a5a00">Вы не вошли в Pinterest или включён VPN?</text>
+  <text x="80" y="970" font-size="16" fill="#1f2328">Тогда Pinterest может показать не все пины. Расширение заметит это и ничего не уберёт — просто войдите и обновите доску ещё раз.</text>
+  </g>
+</svg>

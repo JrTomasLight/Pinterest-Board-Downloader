@@ -9,6 +9,7 @@ function paintSettings(s) {
     const v = s[el.dataset.set];
     if (el.type === "checkbox") el.checked = !!v;
     else el.value = String(v);
+    el.dataset.prev = el.type === "checkbox" ? String(el.checked) : el.value;
   }
 }
 
@@ -27,6 +28,16 @@ function saveSetting(name, value) {
 
 for (const el of setFields) {
   el.addEventListener("change", () => {
+    // настройка с последствиями (data-warn): сначала спрашиваем, при отказе возвращаем как было
+    // data-warn-when — спрашивать только при переходе на это значение
+    const now = el.type === "checkbox" ? String(el.checked) : el.value;
+    const warn = el.dataset.warn && (!el.dataset.warnWhen || el.dataset.warnWhen === now);
+    if (warn && !confirm(el.dataset.warn)) {
+      if (el.type === "checkbox") el.checked = el.dataset.prev === "true";
+      else el.value = el.dataset.prev;
+      return;
+    }
+    el.dataset.prev = el.type === "checkbox" ? String(el.checked) : el.value;
     const name = el.dataset.set;
     const def = PBD.DEFAULTS[name];
     const value = el.type === "checkbox" ? el.checked : typeof def === "number" ? Number(el.value) : el.value;
@@ -35,12 +46,16 @@ for (const el of setFields) {
 }
 
 $("setReset").addEventListener("click", async () => {
-  if (!confirm("Вернуть все настройки к значениям по умолчанию?")) return;
+  const s = await PBD.getSettings();
+  const renumber = s.order !== PBD.DEFAULTS.order
+    ? "\n\nПорядок номеров тоже вернётся к «От старых к новым»: все уже скачанные доски перенумеруются при следующем скачивании или обновлении."
+    : "";
+  if (!confirm("Вернуть все настройки к значениям по умолчанию?" + renumber)) return;
   await chrome.storage.local.remove("settings");
 });
 
 PBD.getSettings().then(paintSettings);
 // настройки могли поменять в другой вкладке загрузок
 chrome.storage.onChanged.addListener((ch, area) => {
-  if (area === "local" && ch.settings) paintSettings({ ...PBD.DEFAULTS, ...(ch.settings.newValue || {}) });
+  if (area === "local" && ch.settings) paintSettings(PBD.withDefaults(ch.settings.newValue));
 });

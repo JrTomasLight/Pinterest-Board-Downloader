@@ -1,0 +1,136 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 1152" width="1280" height="1152" font-family="Segoe UI, system-ui, sans-serif">
+  <defs>
+    <symbol id="pic" viewBox="0 0 60 60"><rect width="60" height="60" rx="9" fill="currentColor"/><circle cx="43" cy="17" r="7" fill="#fff" opacity=".85"/><path d="M0 51 19 28 31 41 39 33 60 53V51a9 9 0 0 1-9 9H9a9 9 0 0 1-9-9z" fill="#fff" opacity=".6"/></symbol>
+    <symbol id="vid" viewBox="0 0 60 60"><rect width="60" height="60" rx="9" fill="currentColor"/><circle cx="30" cy="30" r="15" fill="#fff" opacity=".9"/><path d="M26 22 39 30 26 38z" fill="currentColor"/></symbol>
+    <symbol id="dir" viewBox="0 0 24 20"><path d="M1 3a2 2 0 0 1 2-2h6l2 3h10a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2z" fill="#f5b83d"/><path d="M1 7h22v10a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2z" fill="#ffcf5c"/></symbol>
+    <style>
+      .card{fill:#fff;stroke:#e5e7eb}
+      .h{font-size:21px;font-weight:700;fill:#1f2328}
+      .opt{font-size:13px;font-weight:700;fill:#6b7280;letter-spacing:.4px}
+      .def{fill:#e60023}
+      .t{font-size:15px;fill:#4b5563}
+      .on{fill:#fff0f2}
+      .off{fill:#f3f4f6}
+      .f{font-family:Consolas,"Cascadia Mono",monospace;font-size:14px;fill:#1f2328}
+      .n{font-family:Consolas,"Cascadia Mono",monospace;font-size:13px;fill:#374151;text-anchor:middle}
+      .nb{font-size:11px;font-weight:700;fill:#fff}
+    </style>
+  </defs>
+  <rect width="1280" height="1152" fill="#fbfaf8"/>
+  <rect width="1280" height="96" fill="#e60023"/>
+  <text x="56" y="58" fill="#fff" font-size="32" font-weight="700">Что меняют настройки</text>
+  <text x="58" y="82" fill="#ffd9de" font-size="16">Расширение → вкладка «Настройки». Розовым отмечено то, что стоит сразу.</text>
+
+  <!-- 1. Номер в имени -->
+  <rect class="card" x="56" y="120" width="572" height="232" rx="16"/>
+  <text class="h" x="80" y="158">Нумерация файлов</text>
+  <rect class="on" x="80" y="176" width="524" height="74" rx="12"/>
+  <use href="#pic" x="94" y="186" width="54" height="54" color="#f4a6b0"/>
+  <text class="opt def" x="164" y="206">ВКЛЮЧЁН</text><text class="f" x="164" y="230">0001_823746192.jpg</text>
+  <rect class="off" x="80" y="260" width="524" height="74" rx="12"/>
+  <use href="#pic" x="94" y="270" width="54" height="54" color="#f4a6b0"/>
+  <text class="opt" x="164" y="290">ВЫКЛЮЧЕН</text><text class="f" x="164" y="314">823746192.jpg</text>
+  <text class="t" x="400" y="222">файлы в папке</text><text class="t" x="400" y="242">стоят по порядку</text>
+  <text class="t" x="400" y="306">просто id пина,</text><text class="t" x="400" y="326">без порядка</text>
+
+  <!-- 2. Порядок номеров -->
+  <rect class="card" x="652" y="120" width="572" height="232" rx="16"/>
+  <text class="h" x="676" y="158">Порядок номеров</text>
+  <rect class="on" x="676" y="176" width="524" height="74" rx="12"/>
+  <text class="opt def" x="692" y="198">ОТ СТАРЫХ К НОВЫМ</text>
+  <text class="t" x="692" y="224">0001 — самый старый. Новые пины —</text><text class="t" x="692" y="242">в конец, скачанные не меняются.</text>
+  <g transform="translate(1000 186)">
+    <use href="#pic" width="40" height="40" color="#f4a6b0"/><text class="n" x="20" y="56">1</text>
+    <use href="#pic" x="46" width="40" height="40" color="#8ec5e8"/><text class="n" x="66" y="56">2</text>
+    <use href="#pic" x="92" width="40" height="40" color="#a8d8a0"/><text class="n" x="112" y="56">3</text>
+    <rect x="136" y="-4" width="48" height="48" rx="10" fill="none" stroke="#1f9d55" stroke-width="2.5"/>
+    <use href="#pic" x="140" width="40" height="40" color="#f7c873"/><text class="n" x="160" y="56" fill="#1f9d55" font-weight="700">4</text>
+  </g>
+  <rect class="off" x="676" y="260" width="524" height="74" rx="12"/>
+  <text class="opt" x="692" y="282">КАК НА ДОСКЕ (ОТ НОВЫХ К СТАРЫМ)</text>
+  <text class="t" x="692" y="308">0001 — самый новый. Каждый новый</text><text class="t" x="692" y="326">пин сдвигает номера всех файлов.</text>
+  <g transform="translate(1000 270)">
+    <rect x="-4" y="-4" width="48" height="48" rx="10" fill="none" stroke="#1f9d55" stroke-width="2.5"/>
+    <use href="#pic" width="40" height="40" color="#f7c873"/><text class="n" x="20" y="56" fill="#1f9d55" font-weight="700">1</text>
+    <use href="#pic" x="46" width="40" height="40" color="#a8d8a0"/><text class="n" x="66" y="56">2</text>
+    <use href="#pic" x="92" width="40" height="40" color="#8ec5e8"/><text class="n" x="112" y="56">3</text>
+    <use href="#pic" x="138" width="40" height="40" color="#f4a6b0"/><text class="n" x="158" y="56">4</text>
+  </g>
+
+  <!-- 3. Знаки -->
+  <rect class="card" x="56" y="372" width="572" height="210" rx="16"/>
+  <text class="h" x="80" y="410">Спецсимволы в названиях</text>
+  <text class="t" x="80" y="436">Windows не разрешает  ? : * / |  в названиях папок. Чем заменять:</text>
+  <rect class="on" x="80" y="452" width="524" height="52" rx="12"/>
+  <text class="opt def" x="96" y="483">ВЫКЛЮЧЕНО</text><use href="#dir" x="220" y="466" width="26" height="22"/><text x="256" y="485" font-size="17" fill="#1f2328">What is love_</text>
+  <rect class="off" x="80" y="512" width="524" height="52" rx="12"/>
+  <text class="opt" x="96" y="543">ВКЛЮЧЕНО</text><use href="#dir" x="220" y="526" width="26" height="22"/><text x="256" y="545" font-size="17" fill="#1f2328">What is love？</text>
+  <text class="t" x="420" y="544">похожий знак</text>
+
+  <!-- 4. Разделы -->
+  <rect class="card" x="652" y="372" width="572" height="210" rx="16"/>
+  <text class="h" x="676" y="410">Разделы доски</text>
+  <rect class="on" x="676" y="428" width="256" height="136" rx="12"/>
+  <text class="opt def" x="692" y="452">ОТДЕЛЬНЫМИ ПАПКАМИ</text>
+  <use href="#dir" x="692" y="466" width="22" height="18"/><text class="f" x="722" y="481">_пины</text>
+  <use href="#dir" x="692" y="494" width="22" height="18"/><text class="f" x="722" y="509">1 Раздел</text>
+  <use href="#dir" x="692" y="522" width="22" height="18"/><text class="f" x="722" y="537">2 Раздел</text>
+  <rect class="off" x="944" y="428" width="256" height="136" rx="12"/>
+  <text class="opt" x="960" y="452">ОДНОЙ ПАПКОЙ</text>
+  <use href="#dir" x="960" y="466" width="22" height="18"/><text class="f" x="990" y="481">_пины</text>
+  <text class="t" x="960" y="514">все пины доски</text><text class="t" x="960" y="534">вместе, с общей</text><text class="t" x="960" y="554">нумерацией</text>
+
+  <!-- 4½. Пропуски -->
+  <rect class="card" x="56" y="602" width="1168" height="132" rx="16"/>
+  <text class="h" x="80" y="640">Оставлять пропуски</text>
+  <text class="t" x="80" y="666">Что будет с номерами,</text><text class="t" x="80" y="686">если пин убрали с доски</text>
+  <rect class="on" x="330" y="620" width="436" height="96" rx="12"/>
+  <text class="opt def" x="346" y="642">ВКЛЮЧЕНО</text>
+  <text class="t" x="346" y="668">Номер остаётся пустым.</text><text class="t" x="346" y="688">Остальные файлы</text><text class="t" x="346" y="706">не меняются.</text>
+  <g transform="translate(540 636)">
+    <use href="#pic" width="44" height="44" color="#f4a6b0"/><text class="n" x="22" y="60">1</text>
+    <rect x="52" y="1" width="42" height="42" rx="8" fill="none" stroke="#c4cbd6" stroke-width="2" stroke-dasharray="5 4"/>
+    <use href="#pic" x="102" width="44" height="44" color="#a8d8a0"/><text class="n" x="124" y="60">3</text>
+    <use href="#pic" x="154" width="44" height="44" color="#f7c873"/><text class="n" x="176" y="60">4</text>
+  </g>
+  <rect class="off" x="778" y="620" width="422" height="96" rx="12"/>
+  <text class="opt" x="794" y="642">ВЫКЛЮЧЕНО</text>
+  <text class="t" x="794" y="668">Номера всегда подряд,</text><text class="t" x="794" y="688">но номера файлов после</text><text class="t" x="794" y="706">убранного сдвигаются.</text>
+  <g transform="translate(1000 636)">
+    <use href="#pic" width="44" height="44" color="#f4a6b0"/><text class="n" x="22" y="60">1</text>
+    <use href="#pic" x="52" width="44" height="44" color="#a8d8a0"/><text class="n" x="74" y="60" fill="#e60023" font-weight="700">2</text>
+    <use href="#pic" x="104" width="44" height="44" color="#f7c873"/><text class="n" x="126" y="60" fill="#e60023" font-weight="700">3</text>
+  </g>
+  <g transform="translate(0 152)">
+  <!-- 5. Видео -->
+  <rect class="card" x="56" y="602" width="572" height="230" rx="16"/>
+  <text class="h" x="80" y="640">Видео в пинах</text>
+  <rect class="on" x="80" y="658" width="168" height="152" rx="12"/>
+  <text class="opt def" x="96" y="682">СКАЧИВАТЬ</text>
+  <use href="#vid" x="96" y="694" width="62" height="62" color="#8ec5e8"/>
+  <text class="t" x="96" y="780">видео .mp4</text><text class="t" x="96" y="800" style="font-size:12px">без mp4 — .ts *</text>
+  <rect class="off" x="258" y="658" width="168" height="152" rx="12"/>
+  <text class="opt" x="274" y="682">ТОЛЬКО ОБЛОЖКУ</text>
+  <use href="#pic" x="274" y="694" width="62" height="62" color="#8ec5e8"/>
+  <text class="t" x="274" y="780">кадр-картинка</text><text class="f" x="274" y="800">.jpg</text>
+  <rect class="off" x="436" y="658" width="168" height="152" rx="12"/>
+  <text class="opt" x="452" y="682">ПРОПУСКАТЬ</text>
+  <g transform="translate(452 694)"><use href="#vid" width="62" height="62" color="#d1d5db"/><path d="M8 8 54 54M54 8 8 54" stroke="#e60023" stroke-width="5" stroke-linecap="round"/></g>
+  <text class="t" x="452" y="780">видео-пины</text><text class="t" x="452" y="800">не сохраняются</text>
+
+  <!-- 6. Другое -->
+  <rect class="card" x="652" y="602" width="572" height="230" rx="16"/>
+  <text class="h" x="676" y="640">Другое</text>
+  <text class="t" x="676" y="676" font-size="16"><tspan font-weight="700" fill="#1f2328">Файлов одновременно</tspan> — от 1 до 6.</text>
+  <text class="t" x="676" y="700" font-size="16">Уменьшите, если загрузка обрывается, включён VPN</text>
+  <text class="t" x="676" y="724" font-size="16">или папка лежит на внешнем диске.</text>
+  <text class="t" x="676" y="762" font-size="16"><tspan font-weight="700" fill="#1f2328">Галерея</tspan> — смотреть доску как на сайте, без интернета.</text>
+  <text class="t" x="676" y="798" font-size="16"><tspan font-weight="700" fill="#1f2328">* Видео без mp4 — собирать в .ts</tspan> — иначе обложка.</text>
+
+  <!-- итог -->
+  <rect x="56" y="852" width="1168" height="124" rx="14" fill="#fff4f5" stroke="#ffd0d6"/>
+  <text x="80" y="890" font-size="18" font-weight="700" fill="#b0001b">Поменяли настройку? Скачивать заново ничего не нужно.</text>
+  <text x="80" y="918" font-size="16" fill="#1f2328">При следующем обновлении доски расширение само переименует и переложит файлы.</text>
+  <text x="80" y="950" font-size="16" fill="#1f2328">Если файлов тысячи, диск и процессор какое-то время будут сильно загружены. Не отключайте диск, пока доска обновляется.</text>
+  </g>
+</svg>

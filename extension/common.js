@@ -51,7 +51,9 @@ self.PBD = (() => {
   // Хранятся только изменённые значения; остальное берётся отсюда.
   const DEFAULTS = {
     parallel: 6,          // файлов доски одновременно
-    numbering: true,      // номер пина на доске в начале имени файла
+    numbering: true,      // номер пина в начале имени файла
+    order: "old",         // порядок номеров: "old" — от старых пинов к новым, "board" — как на доске (0001 — самый новый)
+    gaps: true,           // пин убрали — его номер остаётся пропуском (иначе номера пересчитываются подряд)
     prettyNames: false,   // запрещённые символы в названиях — на похожие, а не на «_»
     sections: "folders",  // разделы доски: "folders" — подпапками, "flat" — всё одной папкой
     gallery: true,        // _галерея/index.html
@@ -60,12 +62,21 @@ self.PBD = (() => {
     notify: true,         // системное уведомление, когда загрузки закончились
     theme: "auto",        // "auto", "light", "dark"
   };
+  // Больше 6 файлов сразу не качаем: на медленных и внешних дисках (особенно USB) запись наперегонки
+  // грузит процессор и диск до предела, а внешний диск может и отключиться.
+  const MAX_PARALLEL = 6;
+  // Сохранённые настройки поверх значений по умолчанию; прежние 8 и 10 файлов сразу становятся 6.
+  function withDefaults(saved) {
+    const s = { ...DEFAULTS, ...(saved || {}) };
+    s.parallel = Math.min(MAX_PARALLEL, Math.max(1, Math.round(+s.parallel) || DEFAULTS.parallel));
+    return s;
+  }
   async function getSettings() {
     try {
       const { settings } = await chrome.storage.local.get("settings");
-      return { ...DEFAULTS, ...(settings || {}) };
+      return withDefaults(settings);
     } catch {
-      return { ...DEFAULTS };
+      return withDefaults();
     }
   }
 
@@ -83,5 +94,5 @@ self.PBD = (() => {
   }
 
   return { RESERVED, ACTIVE, isActive, isPinterestHost, pathParts, isBoardPath, isProfilePath, boardKey, safeName,
-    DEFAULTS, getSettings, applyTheme, watchTheme };
+    DEFAULTS, MAX_PARALLEL, withDefaults, getSettings, applyTheme, watchTheme };
 })();

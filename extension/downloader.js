@@ -1,10 +1,32 @@
 // Страница загрузки: пишет файлы досок прямо в выбранную папку
 // (без окна «Сохранить как» на каждый файл).
 
-// Сколько файлов доски качать одновременно — в настройках (по умолчанию 6: pinimg.com такую нагрузку держит).
+// Сколько файлов доски качать одновременно — в настройках (от 1 до 6, по умолчанию 6).
 // найдено меньше этой доли пинов доски — считаем, что Pinterest показал не все, и ничего не убираем
 const PARTIAL_SHARE = 0.8;
-const FILE_OPS_PARALLEL = 8; // одновременных переименований и переносов при сверке
+
+// Бережём диск и процессор: на медленных и внешних дисках тысячи операций наперегонки загружают всё
+// до 100 %, а USB-диск может отключиться. Главное — нумерация от старых к новым (numberPins): уже
+// скачанные файлы почти никогда не переименовываются. Плюс запись крупными кусками и общий предел.
+const FILE_OPS_PARALLEL = 8; // одновременных переименований и переносов при сверке (копирование — через onDisk)
+const DISK_SLOTS = 6;        // одновременных записей на диск (больше 6 файлов сразу и не качается)
+const WRITE_CHUNK = 4 << 20; // копим скачанное и пишем кусками до 4 МБ, а не сотнями мелких записей
+
+// Очередь к диску: не больше DISK_SLOTS операций записи сразу, остальные ждут.
+// Внутри onDisk не вызывать onDisk — иначе можно ждать самого себя.
+let diskBusy = 0;
+const diskWait = [];
+async function onDisk(fn) {
+  if (diskBusy < DISK_SLOTS) diskBusy++;
+  else await new Promise((r) => diskWait.push(r));
+  try {
+    return await fn();
+  } finally {
+    const next = diskWait.shift();
+    if (next) next(); // место переходит следующему
+    else diskBusy--;
+  }
+}
 
 // выполняет fn для каждого элемента, не больше limit одновременно
 async function pool(items, limit, fn) {
@@ -23,7 +45,7 @@ const $ = (id) => document.getElementById(id);
 let settings = { ...PBD.DEFAULTS };
 PBD.getSettings().then((s) => { settings = s; });
 chrome.storage.onChanged.addListener((ch, area) => {
-  if (area === "local" && ch.settings) settings = { ...PBD.DEFAULTS, ...(ch.settings.newValue || {}) };
+  if (area === "local" && ch.settings) settings = PBD.withDefaults(ch.settings.newValue);
 });
 PBD.watchTheme();
 
@@ -79,6 +101,7 @@ async function pickFolder() {
     const h = await window.showDirectoryPicker({ id: "pinboard-dl", mode: "readwrite", startIn: "downloads" });
     await saveRoot(h);
     root = h;
+    guidesChecked = false; // новая папка — положить в неё схемы
     $("folderName").textContent = h.name;
     showNeed("");
     if (typeof libraryReset === "function") libraryReset();
@@ -130,6 +153,10 @@ function getDir(path) {
 
 const REMOVED_DIR = "_убраны с доски";
 const GALLERY_DIR = "_галерея"; // index.html, pins.json и board.json
+// Файлы пинов доски и каждого раздела — в своей подпапке: так в папке доски нет вперемешку
+// тысяч файлов и служебных папок, а сортировка файлов по имени (в т. ч. от Я до А) ничего не прячет.
+// До версии 1.6.0 файлы лежали прямо в папке доски — при следующем скачивании они переезжают сюда.
+const PINS_DIR = "_пины";
 
 // Пояснения внутри служебных папок: что это за папка и откуда в ней файлы.
 // В начале — метка UTF-8 (BOM), чтобы старый Блокнот Windows не показал кириллицу кракозябрами.
@@ -152,8 +179,8 @@ const GALLERY_README = `ПАПКА «${GALLERY_DIR}»
 
 ВАЖНО
 
-  - Не переименовывайте и не перемещайте файлы доски. По id в имени файла расширение узнаёт
-    уже скачанные пины, а index.html находит по имени картинки.
+  - Не переименовывайте и не перемещайте файлы в папке «${PINS_DIR}». По id в имени файла расширение
+    узнаёт уже скачанные пины, а index.html находит по имени картинки.
   - Эту папку можно удалить: при следующем скачивании доски она появится снова.
     До тех пор доски не будет в списке «Мои доски».
 `;
@@ -175,7 +202,7 @@ const REMOVED_README = `ПАПКА «${REMOVED_DIR}»
 ЕСЛИ ЗДЕСЬ ПИН, КОТОРЫЙ НА ДОСКЕ ЕСТЬ
 
   - Скорее всего, это лишняя копия. Такие появлялись в версиях до 1.4.0 из-за ошибок при обновлении доски.
-    Сам пин лежит в папке доски под своим номером — найдите файл с тем же id. Копию можно удалить.
+    Сам пин лежит в папке «${PINS_DIR}» под своим номером — найдите файл с тем же id. Копию можно удалить.
   - Или Pinterest тогда показал не все пины: вы не вошли в аккаунт или мешал VPN.
     Начиная с версии 1.4.1 в таком случае файлы остаются на месте.
     Войдите в аккаунт и скачайте доску ещё раз — недостающие пины скачаются заново.
@@ -183,7 +210,7 @@ const REMOVED_README = `ПАПКА «${REMOVED_DIR}»
 
 КАК УЗНАТЬ, ЧТО ЭТО ЗА ПИН
 
-  Имя файла:          <номер на доске в момент переноса>_<id пина>.jpg
+  Имя файла:          <номер пина в момент переноса>_<id пина>.jpg
                       (или просто <id пина>.jpg, если нумерация выключена в настройках)
   Пин на Pinterest:   https://www.pinterest.com/pin/<id пина>/
 `;
@@ -241,11 +268,13 @@ async function moveFile(dir, name, targetDir, newName) {
       moveFails++; // пробуем копированием
     }
   }
-  const file = await h.getFile();
-  const nh = await targetDir.getFileHandle(newName, { create: true });
-  const w = await nh.createWritable();
-  await w.write(file);
-  await w.close();
+  await onDisk(async () => {
+    const file = await h.getFile();
+    const nh = await targetDir.getFileHandle(newName, { create: true });
+    const w = await nh.createWritable();
+    await w.write(file);
+    await w.close();
+  });
   await dir.removeEntry(name);
 }
 
@@ -320,6 +349,64 @@ async function syncSingles(folder, dir, stats) {
   return jobs;
 }
 
+// Номер в имени файла идёт от старых пинов к новым: самый старый пин папки — 0001, новый пин получает
+// следующий номер. Pinterest показывает доску от новых к старым и новые пины добавляет наверх, поэтому
+// новые пины просто продолжают нумерацию, а уже скачанные файлы не переименовываются. Чтобы в папке
+// было как на доске (сначала новые), её сортируют по имени от Я до А.
+// Номер уже скачанного файла сохраняется, пока не нарушает порядок; если пин удалили — в номерах
+// остаётся пропуск, это нормально. Переименовываются только пины, которые на доске переставили.
+// Настройка «Порядок номеров» = «Как на доске» (order "board"): 0001 — самый новый пин; тот же расчёт,
+// только в порядке доски, — и новые пины наверху сдвигают номера всех остальных.
+// Настройка «Оставлять пропуски в номерах» выключена (gaps false): номера всегда подряд 1, 2, 3…
+// pins — в порядке доски (от новых к старым); mine(dir) — файл лежит в папке этих пинов;
+// выставляет pin.n и m.stem.
+function numberPins(pins, mine, have, order = "old", gaps = true) {
+  const list = order === "board" ? pins.slice() : pins.slice().reverse(); // в порядке номеров
+  const n = list.length;
+  // номер уже скачанного файла пина в этой папке (0 — файла нет или он без номера)
+  const old = list.map((pin) => {
+    for (const m of pin.media) {
+      const f = (have.get(m.key) || []).find((x) => mine(x.dir));
+      if (!f) continue;
+      const stem = f.name.replace(/\.[^.]+$/, "");
+      return stem !== m.key && stem.endsWith("_" + m.key) ? +stem.slice(0, -m.key.length - 1) || 0 : 0;
+    }
+    return 0;
+  });
+  // Какие номера можно оставить: самая длинная цепочка, где номера растут и между соседними
+  // хватает места для пинов посередине (old - позиция не убывает, и перед первым есть место).
+  const tails = [];
+  const prev = new Array(n).fill(-1);
+  const slack = (p) => old[p] - p;
+  for (let p = 0; p < n; p++) {
+    if (!old[p] || slack(p) < 1) continue;
+    let lo = 0, hi = tails.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (slack(tails[mid]) <= slack(p)) lo = mid + 1;
+      else hi = mid;
+    }
+    prev[p] = lo ? tails[lo - 1] : -1;
+    tails[lo] = p;
+  }
+  const keep = new Set();
+  for (let p = tails.length ? tails[tails.length - 1] : -1; p >= 0; p = prev[p]) keep.add(p);
+  const stable = [];
+  let last = 0;
+  for (let p = 0; p < n; p++) stable.push((last = keep.has(p) ? old[p] : last + 1));
+  // Сплошная нумерация 1, 2, 3… — если она переименует не больше файлов или прежние номера почти
+  // все не годятся (папку скачали прежней версией, где 0001 был у самого нового пина).
+  const fresh = list.map((_, p) => p + 1);
+  const renamed = (nums) => nums.filter((x, p) => old[p] && old[p] !== x).length;
+  const numbered = old.filter(Boolean).length;
+  const nums = gaps && renamed(stable) < renamed(fresh) && keep.size * 2 >= numbered ? stable : fresh;
+  const width = Math.max(4, String(n ? nums[n - 1] : 0).length);
+  list.forEach((pin, p) => {
+    pin.n = nums[p];
+    for (const m of pin.media) m.stem = `${String(nums[p]).padStart(width, "0")}_${m.key}`;
+  });
+}
+
 // Сверяет папки доски с текущей доской и возвращает список того, что нужно скачать.
 // Файлы пина ищутся во всех папках доски: в корне и в папках разделов (если качается вся доска,
 // то и в папках прежних разделов). Так пин, перешедший в другой раздел, и файлы после смены настроек
@@ -332,7 +419,7 @@ async function syncBoard(board, stats, step = () => {}, keepMissing = false) {
   if (!folders.length) return [];
   if (folders[0].single) return syncSingles(folders[0], await getDir(folders[0].path), stats);
 
-  const places = new Map(); // путь -> папка
+  const places = new Map(); // путь -> папка (доски, раздела или прежнего раздела)
   for (const f of folders) places.set(f.path, await getDir(f.path));
   if (!board.folders[0].skip) {
     const rootDir = await getDir(board.root);
@@ -343,8 +430,23 @@ async function syncBoard(board, stats, step = () => {}, keepMissing = false) {
   }
   board.leftovers = [...places.keys()].filter((p) => !folders.some((f) => f.path === p));
 
+  // Файлы пинов ищутся и в «_пины», и прямо в папке (так лежали до версии 1.6.0 — оттуда переезжают).
+  // owner — папка, к которой относится место: в её «_убраны с доски» уходят лишние файлы.
+  const owner = new Map(); // папка с файлами -> папка доски или раздела
+  const pinDirs = new Map(); // путь папки -> её «_пины»
+  for (const [path, dir] of places) {
+    owner.set(dir, dir);
+    const current = folders.some((f) => f.path === path);
+    let pd = null;
+    if (current) pd = await dir.getDirectoryHandle(PINS_DIR, { create: true });
+    else if (await hasDir(dir, PINS_DIR)) pd = await dir.getDirectoryHandle(PINS_DIR);
+    if (!pd) continue;
+    owner.set(pd, dir);
+    pinDirs.set(path, pd);
+  }
+
   const have = new Map(); // ключ пина -> [{ dir, name }]
-  for (const dir of places.values()) {
+  for (const dir of owner.keys()) {
     for (const [key, names] of await existingPinFiles(dir, step)) {
       if (!have.has(key)) have.set(key, []);
       for (const name of names) have.get(key).push({ dir, name });
@@ -354,7 +456,10 @@ async function syncBoard(board, stats, step = () => {}, keepMissing = false) {
   const jobs = [];
   const renames = [];
   for (const folder of folders) {
-    const dir = places.get(folder.path);
+    const dir = pinDirs.get(folder.path);
+    // номер сохраняется только у файлов, которые уже лежат в «_пины» этой папки: остальные всё равно
+    // переезжают, и им можно бесплатно дать номер по порядку
+    if (board.numbering) numberPins(folder.pins, (d) => d === dir, have, board.order, board.gaps);
     for (const pin of folder.pins) {
       pin.files = pin.media.map(() => null);
       pin.media.forEach((m, k) => {
@@ -385,7 +490,8 @@ async function syncBoard(board, stats, step = () => {}, keepMissing = false) {
 
   // своя «_убраны с доски» у каждой папки; создаётся один раз, даже если в неё переносят сразу несколько файлов
   const removedDirs = new Map();
-  const openRemoved = (dir) => {
+  const openRemoved = (from) => {
+    const dir = owner.get(from) || from; // из «_пины» — в «_убраны с доски» папки доски или раздела
     if (!removedDirs.has(dir)) {
       removedDirs.set(dir, (async () => {
         const d = await dir.getDirectoryHandle(REMOVED_DIR, { create: true });
@@ -440,7 +546,7 @@ async function removeLeftover(path) {
   const parent = await getDir(path.slice(0, i));
   const name = path.slice(i + 1);
   const dir = await parent.getDirectoryHandle(name);
-  const service = { [GALLERY_DIR]: [README_TXT, "index.html", "pins.json", BOARD_INFO], [REMOVED_DIR]: [README_TXT] };
+  const service = { [GALLERY_DIR]: [README_TXT, "index.html", "pins.json", BOARD_INFO], [REMOVED_DIR]: [README_TXT], [PINS_DIR]: [] };
   for await (const [n, h] of dir.entries()) {
     if (h.kind === "file" || !service[n]) return;
     for await (const [n2, h2] of h.entries()) if (h2.kind !== "file" || !service[n].includes(n2)) return;
@@ -512,9 +618,22 @@ async function readAll(resp) {
 async function writeResponse(dir, name, resp) {
   const fh = await dir.getFileHandle(name, { create: true });
   const w = await fh.createWritable();
+  let parts = [], size = 0;
+  const flush = async () => {
+    if (!size) return;
+    const blob = new Blob(parts);
+    parts = [];
+    size = 0;
+    await onDisk(() => w.write(blob));
+  };
   try {
-    await readBody(resp, (chunk) => w.write(chunk));
-    await w.close();
+    await readBody(resp, async (chunk) => {
+      parts.push(chunk);
+      size += chunk.byteLength;
+      if (size >= WRITE_CHUNK) await flush();
+    });
+    await flush();
+    await onDisk(() => w.close()); // при закрытии браузер переносит готовый файл на место
   } catch (e) {
     try { await w.abort(); } catch { /* уже закрыт */ }
     try { await dir.removeEntry(name); } catch { /* нет файла */ }
@@ -523,10 +642,12 @@ async function writeResponse(dir, name, resp) {
 }
 
 async function writeText(dir, name, text) {
-  const fh = await dir.getFileHandle(name, { create: true });
-  const w = await fh.createWritable();
-  await w.write(text);
-  await w.close();
+  await onDisk(async () => {
+    const fh = await dir.getFileHandle(name, { create: true });
+    const w = await fh.createWritable();
+    await w.write(text);
+    await w.close();
+  });
 }
 
 class HttpError extends Error {}
@@ -615,9 +736,10 @@ async function saveHls(dir, m) {
   try {
     for (const s of segs) {
       checkCancel();
-      await w.write(await readAll(await get(s)));
+      const seg = await readAll(await get(s));
+      await onDisk(() => w.write(seg));
     }
-    await w.close();
+    await onDisk(() => w.close());
   } catch (e) {
     try { await w.abort(); } catch { /* */ }
     try { await dir.removeEntry(name); } catch { /* нет файла */ }
@@ -667,7 +789,7 @@ function indexHtml(folder) {
   for (const pin of folder.pins) {
     for (const f of pin.files) {
       if (!f) continue;
-      const src = esc("../" + encodeURI(f)); // страница лежит в подпапке _галерея
+      const src = esc(`../${encodeURI(PINS_DIR)}/` + encodeURI(f)); // страница лежит в подпапке _галерея
       const media = /\.(mp4|ts)$/i.test(f)
         ? `<video src="${src}" controls loop muted preload="metadata"></video>`
         : `<img src="${src}" loading="lazy">`;
@@ -806,6 +928,10 @@ function applySettings(board, s) {
     board.folders = [folders[0]];
   }
 
+  // номера файлов выставляет syncBoard (numberPins): от старых пинов к новым, сохраняя уже скачанные
+  board.numbering = !!s.numbering;
+  board.order = s.order;
+  board.gaps = s.gaps !== false;
   for (const f of board.folders) {
     for (const pin of f.pins) {
       for (const m of pin.media) {
@@ -882,7 +1008,7 @@ async function downloadBoard(board, view) {
       view.update(done, total, failed);
     }
   }
-  const parallel = Math.min(10, Math.max(1, Math.round(+s.parallel) || PBD.DEFAULTS.parallel));
+  const parallel = PBD.withDefaults(s).parallel;
   await Promise.all(Array.from({ length: parallel }, worker));
   checkCancel();
   view.status("Пишу галерею…");
@@ -1253,6 +1379,35 @@ async function renderQueue() {
   });
 }
 
+// ------------------------------------------------------------ схемы-подсказки в выбранной папке
+// Три картинки в корне выбранной папки (не в каждой доске — чтобы не множились): что где лежит,
+// что меняют настройки, что бывает при обновлении доски. Пишутся, когда папку выбрали впервые
+// или схемы поменялись (GUIDE_VERSION поднять вместе с картинками в extension/guide/).
+// Если человек их удалил, до следующей смены схем они не возвращаются.
+const GUIDE_VERSION = 1;
+const GUIDES = [
+  ["guide/1-folder.png", "Как пользоваться 1 — что лежит в этой папке.png"],
+  ["guide/2-settings.png", "Как пользоваться 2 — что меняют настройки.png"],
+  ["guide/3-update.png", "Как пользоваться 3 — что будет при обновлении доски.png"],
+];
+let guidesChecked = false;
+async function writeGuides() {
+  if (guidesChecked || !root) return;
+  guidesChecked = true;
+  const mark = `${root.name}|${GUIDE_VERSION}`;
+  const { guides } = await chrome.storage.local.get("guides");
+  if (guides === mark) return;
+  for (const [src, name] of GUIDES) {
+    const blob = await (await fetch(chrome.runtime.getURL(src))).blob();
+    await onDisk(async () => {
+      const w = await (await root.getFileHandle(name, { create: true })).createWritable();
+      await w.write(blob);
+      await w.close();
+    });
+  }
+  await chrome.storage.local.set({ guides: mark });
+}
+
 async function run() {
   if (running) return;
   running = true; // ставим сразу: пока ждём папку, могут прийти новые доски
@@ -1263,6 +1418,7 @@ async function run() {
     for (const p of pending) if (!seen.has(p.key)) await setJob(p.job, { phase: "folder" });
     return;
   }
+  writeGuides().catch(() => {}); // подсказки — не повод мешать загрузкам
   try {
     // пока ждать нечего, очередь не занимаем — иначе другие вкладки зря решат, что она занята
     if (await hasWork()) await withQueueLock(processQueue);
