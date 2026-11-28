@@ -37,7 +37,7 @@
   <path class="ln" d="M300 263 H 540"/><path class="ln" d="M266 369 H 540"/><path class="ln" d="M370 475 H 540"/><path class="ln" d="M400 581 H 540"/><path class="ln" d="M330 691 H 540"/>
 
   <rect class="cb" x="540" y="222" width="684" height="84" rx="14"/><use href="#grid" x="556" y="234" width="60" height="60"/>
-  <text class="ch" x="634" y="258">Посмотреть доску, как на сайте</text><text class="ct" x="634" y="284">Откройте здесь файл index.html. Работает даже без интернета.</text>
+  <text class="ch" x="634" y="258">Посмотреть доску, как на сайте</text><text class="ct" x="634" y="284">Откройте здесь gallery.html: поиск, сортировка, без интернета.</text>
   <rect class="cb" x="540" y="328" width="684" height="84" rx="14"/><use href="#stack" x="556" y="340" width="60" height="60"/>
   <text class="ch" x="634" y="364">Сами картинки и видео</text><text class="ct" x="634" y="390">Номер 1 — самый старый пин. У новых пинов — номера дальше.</text>
   <rect class="cb" x="540" y="434" width="684" height="84" rx="14"/><use href="#box" x="556" y="446" width="60" height="60"/>

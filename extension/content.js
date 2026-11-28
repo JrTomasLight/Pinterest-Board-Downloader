@@ -171,8 +171,10 @@
 
   async function collectPins(iter, src, label, progress) {
     const pins = [];
+    const ids = new Set(); // Pinterest при подгрузке страниц иногда отдаёт один пин дважды
     for await (const item of iter) {
-      if (isPin(item)) {
+      if (isPin(item) && !ids.has(String(item.id))) {
+        ids.add(String(item.id));
         pins.push(item);
         if (pins.length % 25 === 0) progress(`${label}: найдено пинов ${pins.length}…`);
       }
