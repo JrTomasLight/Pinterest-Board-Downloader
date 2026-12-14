@@ -42,7 +42,7 @@ async function resetJobs() {
   }
   if (remove.length) await chrome.storage.local.remove(remove);
   if (Object.keys(set).length) await chrome.storage.local.set(set);
-  await chrome.storage.local.remove(["queueOwner", "status"]);
+  await chrome.storage.local.remove("status");
 }
 
 chrome.runtime.onStartup.addListener(() => {
@@ -116,6 +116,11 @@ function waitLoaded(tabId) {
   });
 }
 
+let openingTab = null;
+chrome.tabs.onActivated.addListener(async ({ tabId }) => {
+  if (await getTempTab() === tabId) await setTempTab(null);
+});
+
 async function pinterestTab(preferId) {
   if (preferId) {
     try {
@@ -123,7 +128,12 @@ async function pinterestTab(preferId) {
       if (t.url && isPinterestHost(new URL(t.url).hostname)) return t.id;
     } catch { /* вкладка закрыта */ }
   }
-  clearTimeout(tempCloseTimer); // вкладка снова нужна — не закрываем
+  clearTimeout(tempCloseTimer);
+  if (!openingTab) openingTab = openPinterestTab().finally(() => { openingTab = null; });
+  return openingTab;
+}
+
+async function openPinterestTab() {
   const open = await chrome.tabs.query({ url: PINTEREST_TABS });
   const ready = open.find((t) => t.status === "complete") || open[0];
   if (ready) return ready.id;
@@ -137,12 +147,17 @@ async function pinterestTab(preferId) {
 const inject = (tabId) => chrome.scripting.executeScript({ target: { tabId }, files: ["common.js", "content.js"] });
 
 // Сбор пинов: ответ придёт отдельным сообщением collected или error.
-async function startCollect(target, preferTabId, job) {
+async function startCollect(target, preferTabId, job, key, epoch) {
   const tabId = await pinterestTab(preferTabId);
   tabUsers++;
   try {
     await inject(tabId);
-    await chrome.tabs.sendMessage(tabId, { cmd: "collect", ...target, job });
+    if (!(await currentCollection(epoch))) {
+      releaseTab(tabId);
+      return;
+    }
+    await setStatus({ text: "Ищу пины…", tabId, key });
+    await chrome.tabs.sendMessage(tabId, { cmd: "collect", ...target, job, key, epoch });
   } catch (e) {
     releaseTab(tabId);
     throw e;
@@ -172,30 +187,44 @@ async function setJob(job, state) {
 // иначе два сбора наперебой пишут свой счётчик, а доска встаёт в очередь дважды.
 // Так бывает, если обновить вкладку загрузок посреди сбора или нажать кнопку на доске ещё раз.
 const COLLECT_FRESH_MS = 4 * 60 * 1000;
-async function alreadyCollecting(job) {
+async function alreadyCollecting(job, key, epoch) {
   if (!job) return false;
   const s = (await chrome.storage.local.get("job:" + job))["job:" + job];
-  return !!(s && s.phase === "collect" && Date.now() - (s.at || 0) < COLLECT_FRESH_MS);
+  return !!(s && s.phase === "collect" && s.epoch === epoch && (!key || !s.key || s.key === key)
+    && Date.now() - (s.at || 0) < COLLECT_FRESH_MS);
 }
 
-async function download(url, tabId, job, quiet = false) {
-  await setStatus({ text: "Ищу пины…" });
+// «Убрать всё» меняет метку для всех последующих сборов, в том числе
+// запущенных со страницы Pinterest до появления строки в очереди.
+async function currentCollection(epoch) {
+  return epoch === (await chrome.storage.local.get("collectEpoch")).collectEpoch;
+}
+
+async function download(url, tabId, job, quiet = false, key) {
+  const { collectEpoch: epoch } = await chrome.storage.local.get("collectEpoch");
+  await setStatus({ text: "Ищу пины…", key });
   try {
     const target = await classify(url);
     if (target.profile) {
       throw new Error("Это ссылка на профиль. Выбрать его доски можно во вкладке загрузок — вставьте ссылку туда.");
     }
     if (target.board) job = boardKey(target.board); // по нему кнопка на странице доски видит, что происходит
-    if (await alreadyCollecting(job)) return job;
+    if (!(await currentCollection(epoch)) || await alreadyCollecting(job, key, epoch)) return job;
     if (job) {
       const q = (await quietJobs()).filter((j) => j !== job);
       if (quiet) q.push(job);
       await chrome.storage.session.set({ quietJobs: q.slice(-500) });
       await setDropped(job, false);
     }
-    await setJob(job, { phase: "collect", text: "Ищу пины…" });
-    await startCollect(target, tabId, job);
+    const ready = await inQueueOrder(async () => {
+      if (!(await currentCollection(epoch)) || (key && !(await waitingFor(key)))) return false;
+      await setJob(job, { phase: "collect", text: "Ищу пины…", key, epoch });
+      return true;
+    });
+    if (!ready) return job;
+    await startCollect(target, tabId, job, key, epoch);
   } catch (e) {
+    if (!(await currentCollection(epoch)) || (key && !(await waitingFor(key)))) return job;
     await setStatus({ error: e.message || String(e) });
     await setJob(job, { phase: "error", text: e.message || String(e) });
   }
@@ -210,8 +239,12 @@ function releaseTab(tabId) {
   tempCloseTimer = setTimeout(async () => {
     const id = await getTempTab();
     if (id !== tabId || tabUsers) return;
+    const tab = await chrome.tabs.get(id).catch(() => null);
+    if (tabUsers || openingTab || await getTempTab() !== id) return;
     await setTempTab(null);
-    chrome.tabs.remove(id).catch(() => {});
+    if (tab && !tab.active && !tab.pinned && !tab.pendingUrl && tab.url === "https://www.pinterest.com/" && !tabUsers) {
+      chrome.tabs.remove(id).catch(() => {});
+    }
   }, TEMP_IDLE_MS);
 }
 
@@ -219,14 +252,24 @@ function releaseTab(tabId) {
 // Очередь (pending) меняют сообщения от разных страниц и вкладок Pinterest. Чтение и запись
 // идут строго по одному, иначе одновременные изменения затирали бы друг друга.
 let pendingChain = Promise.resolve();
-function editPending(fn) {
-  const p = pendingChain.then(async () => {
-    const { pending = [] } = await chrome.storage.local.get("pending");
-    const next = await fn(pending);
-    await chrome.storage.local.set({ pending: next || pending });
-  });
+function inQueueOrder(fn) {
+  const p = pendingChain.then(fn);
   pendingChain = p.catch(() => {});
   return p;
+}
+
+function editPending(fn) {
+  return inQueueOrder(async () => {
+    const { pending = [] } = await chrome.storage.local.get("pending");
+    const changes = {};
+    const next = await fn(pending, changes);
+    if (next !== false) await chrome.storage.local.set({ ...changes, pending: next || pending });
+  });
+}
+
+async function waitingFor(key) {
+  const { pending = [] } = await chrome.storage.local.get("pending");
+  return pending.some((p) => p.key === key && !p.data);
 }
 
 // ------------------------------------------------------------ страница загрузки
@@ -279,8 +322,13 @@ async function setDropped(job, on) {
 }
 
 async function setStatus(status) {
-  await chrome.storage.local.set({ status });
+  await chrome.storage.local.set({ status: { ...status, at: Date.now() } });
 }
+
+chrome.tabs.onRemoved.addListener(async (tabId) => {
+  const { status } = await chrome.storage.local.get("status");
+  if (status?.tabId === tabId) await setStatus({ error: "Вкладка Pinterest закрыта." });
+});
 
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   (async () => {
@@ -288,7 +336,7 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       const fromPage = !!(sender.url && sender.url.startsWith(PAGE));
       // вкладка загрузок сама просит скачать — Pinterest-вкладкой будет любая, а не она
       const job = await download(msg.url, fromPage ? null : msg.tabId || (sender.tab && sender.tab.id), msg.job,
-        fromPage);
+        fromPage, fromPage ? msg.key : undefined);
       reply({ ok: true, job });
       return;
     } else if (msg.type === "inspect") {
@@ -308,50 +356,81 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
         reply({ error: e.message || String(e) });
       }
       return;
+    } else if (msg.type === "stopCollecting") {
+      // Одна запись убирает все строки и отменяет сбор даже в других вкладках.
+      // Новые ссылки, добавленные после неё, останутся в очереди.
+      await inQueueOrder(async () => {
+        const all = await chrome.storage.local.get(null);
+        const at = Date.now();
+        const changes = { collectEpoch: crypto.randomUUID(), pending: [], status: { done: true, at } };
+        for (const p of all.pending || []) {
+          if (p.job) changes["job:" + p.job] = { phase: "removed", at };
+        }
+        for (const [k, v] of Object.entries(all)) {
+          if (k.startsWith("job:") && v?.phase === "collect") changes[k] = { phase: "cancelled", at };
+        }
+        await chrome.storage.local.set(changes);
+      });
     } else if (msg.type === "progress") {
-      await setStatus({ text: msg.text });
-      await setJob(msg.job, { phase: "collect", text: msg.text });
+      await inQueueOrder(async () => {
+        const state = msg.job && (await chrome.storage.local.get("job:" + msg.job))["job:" + msg.job];
+        if (msg.key && (state?.phase !== "collect" || state.key !== msg.key)) return;
+        if (!(await currentCollection(msg.epoch))) return;
+        await setStatus({ text: msg.text, tabId: sender.tab?.id, key: msg.key });
+        await setJob(msg.job, { phase: "collect", text: msg.text, key: msg.key, epoch: msg.epoch });
+      });
     } else if (msg.type === "error") {
       releaseTab(sender.tab && sender.tab.id);
-      await setStatus({ error: msg.text });
-      await setJob(msg.job, { phase: "error", text: msg.text });
+      await inQueueOrder(async () => {
+        if (!(await currentCollection(msg.epoch)) || (msg.key && !(await waitingFor(msg.key)))) return;
+        await setStatus({ error: msg.text });
+        await setJob(msg.job, { phase: "error", text: msg.text });
+      });
     } else if (msg.type === "queueLinks") {
       // доски и пины из вкладки загрузок сразу встают в очередь, а пины у них соберутся в свой черёд
       const added = [];
-      await editPending((pending) => {
+      await editPending((pending, changes) => {
         const have = new Set(pending.map((p) => p.job).filter(Boolean));
         for (const it of msg.items || []) {
           if (!it.url || (it.job && have.has(it.job))) continue;
           if (it.job) have.add(it.job);
-          added.push({ key: `link-${Date.now()}-${added.length}`, link: it.url, job: it.job || null, title: it.title || it.url });
+          added.push({ key: crypto.randomUUID(), link: it.url, job: it.job || null, title: it.title || it.url });
         }
+        for (const p of added) if (p.job) changes["job:" + p.job] = { phase: "queued", at: Date.now() };
         return [...pending, ...added];
       });
-      for (const p of added) await setJob(p.job, { phase: "queued" });
       reply({ added: added.length, skipped: (msg.items || []).length - added.length });
       return;
     } else if (msg.type === "collected") {
       releaseTab(sender.tab && sender.tab.id);
-      if (msg.job && (await droppedJobs()).includes(msg.job)) {
-        await setDropped(msg.job, false);
-        await setJob(msg.job, { phase: "removed" });
-        reply({ ok: true });
-        return;
-      }
-      await editPending((pending) => {
-        // доска уже стоит в очереди (ждёт пинов или ещё не начала качаться) — обновляем её место,
-        // а не добавляем вторую такую же в конец
-        const slot = msg.job && (pending.find((p) => !p.data && p.job === msg.job)
-          || pending.find((p) => p.data && p.job === msg.job));
+      let accepted = false;
+      await editPending(async (pending, changes) => {
+        if (!(await currentCollection(msg.epoch))) return false;
+        // Проверка и заполнение строки идут вместе с удалением через editPending.
+        // Старый ответ не должен ни создать строку, ни заполнить новую с тем же адресом.
+        if (!msg.key && msg.job && (await droppedJobs()).includes(msg.job)) {
+          await setDropped(msg.job, false);
+          return false;
+        }
+        const slot = msg.key ? pending.find((p) => p.key === msg.key && !p.data)
+          : msg.job && pending.find((p) => p.job === msg.job);
+        if (msg.key && !slot) return false;
+        accepted = true;
+        const at = Date.now();
+        if (msg.job) changes["job:" + msg.job] = { phase: "queued", found: msg.data.found, gated: !!msg.data.gated, at };
+        changes.status = { text: `${msg.data.title}: загрузка идёт во вкладке загрузок.`, done: true, at };
         if (slot) {
           slot.data = msg.data;
           delete slot.link;
         } else {
-          pending.push({ key: `${msg.data.id}-${Date.now()}`, data: msg.data, job: msg.job || null });
+          pending.push({ key: crypto.randomUUID(), data: msg.data, job: msg.job || null });
         }
       });
-      await setJob(msg.job, { phase: "queued", found: msg.data.found, gated: !!msg.data.gated });
-      await setStatus({ text: `${msg.data.title}: загрузка идёт во вкладке загрузок.`, done: true });
+      if (!accepted) {
+        const { status } = await chrome.storage.local.get("status");
+        if (status?.key === msg.key && await currentCollection(msg.epoch)) await setStatus({ done: true });
+        return reply({ ok: true });
+      }
       // нажали на Pinterest — переходим во вкладку загрузок; добавили из неё самой — никуда не переключаем
       await openDownloader(!(msg.job && (await quietJobs()).includes(msg.job)));
     } else if (msg.type === "reorder") {
@@ -380,7 +459,7 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       await chrome.storage.local.set({ justUpdated: { from: currentVersion(), to: msg.version } });
     }
     reply({ ok: true });
-  })();
+  })().catch((e) => reply({ error: String(e.message || e) }));
   return true;
 });
 
@@ -389,7 +468,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
   await resetJobs();
   // после обновления в один клик открываем вкладку загрузок с сообщением «Обновлено»
   const { justUpdated } = await chrome.storage.local.get("justUpdated");
-  if (details.reason === "update" && justUpdated && justUpdated.to === currentVersion()) {
+  if (details.reason === "update" && justUpdated) {
     await openDownloader();
   }
   updateCheck(true);

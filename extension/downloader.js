@@ -29,15 +29,21 @@ async function onDisk(fn) {
 }
 
 // выполняет fn для каждого элемента, не больше limit одновременно
-async function pool(items, limit, fn) {
-  let next = 0;
+async function pool(items, limit, fn, signal = activeSignal) {
+  let next = 0, failure;
   async function worker() {
-    while (next < items.length) {
+    while (!failure && next < items.length) {
       const i = next++;
-      await fn(items[i], i);
+      try {
+        if (signal && signal.aborted) throw new Cancelled("отменено");
+        await fn(items[i], i, signal);
+      } catch (e) {
+        failure ||= e || new Error("Ошибка обработки файла");
+      }
     }
   }
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  await Promise.allSettled(Array.from({ length: Math.min(limit, items.length) }, worker));
+  if (failure) throw failure;
 }
 const $ = (id) => document.getElementById(id);
 
@@ -75,6 +81,7 @@ function idb(mode, fn) {
     open.onsuccess = () => {
       const tx = open.result.transaction("kv", mode);
       const req = fn(tx.objectStore("kv"));
+      open.result.close(); // соединение закроется после завершения транзакции
       tx.oncomplete = () => resolve(req && req.result);
       tx.onerror = () => reject(tx.error);
     };
@@ -84,6 +91,7 @@ const loadRoot = () => idb("readonly", (s) => s.get("root"));
 const saveRoot = (h) => idb("readwrite", (s) => s.put(h, "root"));
 
 let root = null;
+let boardRoot = null; // пока идёт сверка и запись, выбор новой папки относится к следующей доске
 
 async function hasPermission(h, ask) {
   const opts = { mode: "readwrite" };
@@ -143,7 +151,7 @@ const dirCache = new Map();
 function getDir(path) {
   if (!dirCache.has(path)) {
     dirCache.set(path, (async () => {
-      let d = root;
+      let d = boardRoot || root;
       for (const part of path.split("/").filter(Boolean)) d = await d.getDirectoryHandle(part, { create: true });
       return d;
     })());
@@ -202,9 +210,9 @@ const REMOVED_README = `ПАПКА «${REMOVED_DIR}»
 ЕСЛИ ЗДЕСЬ ПИН, КОТОРЫЙ НА ДОСКЕ ЕСТЬ
 
   - Скорее всего, это лишняя копия. Такие появлялись в версиях до 1.4.0 из-за ошибок при обновлении доски.
-    Сам пин лежит в папке «${PINS_DIR}» под своим номером — найдите файл с тем же id. Копию можно удалить.
+    Сам пин лежит в папке «${PINS_DIR}». Перед удалением сравните оба файла с тем же id.
   - Или это копия пина с буквенным id (0481_AYDd1SIdxf….jpg). Версии до 1.7.0 такие пины не узнавали
-    и скачивали заново под новыми номерами. Сам пин лежит в «${PINS_DIR}», копию можно удалить.
+    и скачивали заново под новыми номерами. Перед удалением сравните файлы с тем же id.
   - Или Pinterest тогда показал не все пины: вы не вошли в аккаунт или мешал VPN.
     Начиная с версии 1.4.1 в таком случае файлы остаются на месте.
     Войдите в аккаунт и скачайте доску ещё раз — недостающие пины скачаются заново.
@@ -229,15 +237,11 @@ const VIDEO_EXT = /\.(mp4|ts)$/i;
 function pinKey(stem, known) {
   if (known) {
     if (known.has(stem)) return stem;
-    const m = stem.match(/^\d+_(.+)$/);
+    const m = stem.match(/^\d{4,7}_(.+)$/);
     if (m && known.has(m[1])) return m[1];
   }
-  const p = stem.split("_");
-  if (p.every((x) => /^\d+$/.test(x))) {
-    if (p.length === 3) return p[2].length === 2 ? `${p[1]}_${p[2]}` : null;
-    if (p.length === 2) return p[1].length !== 2 ? p[1] : p[0].length >= 9 ? stem : null;
-    return p.length === 1 && p[0].length >= 9 ? stem : null;
-  }
+  const numeric = stem.match(/^(?:\d{4,7}_)?(\d{9,}(?:_\d{2})?)$/);
+  if (numeric) return numeric[1];
   const m = stem.match(/^\d{4,7}_([A-Za-z0-9_-]{10,})$/);
   return m ? m[1] : null;
 }
@@ -256,8 +260,9 @@ async function existingPinFiles(dir, step, known) {
     // недописанный временный файл браузера (загрузку прервали) — доски качаются по одной,
     // так что сейчас в эту папку никто не пишет и его можно убрать
     if (name.endsWith(".crswap")) { swaps.push(name); continue; }
+    if (!MEDIA_EXT.test(name)) continue;
     const key = pinKey(name.replace(/\.[^.]+$/, ""), known);
-    if (!key) continue;
+    if (!key || !known.has(key) || !(await h.getFile()).size) continue;
     if (!map.has(key)) map.set(key, []);
     map.get(key).push(name);
   }
@@ -269,7 +274,8 @@ async function hasDir(parent, name) {
   try {
     await parent.getDirectoryHandle(name);
     return true;
-  } catch {
+  } catch (e) {
+    if (e.name !== "NotFoundError") throw e;
     return false;
   }
 }
@@ -277,29 +283,75 @@ async function hasDir(parent, name) {
 // Переименование/перенос файла. move() есть не во всех версиях браузера — тогда копируем.
 // Если move() не сработал несколько раз подряд, дальше сразу копируем, не тратя на него время.
 let moveFails = 0;
-async function moveFile(dir, name, targetDir, newName) {
+async function fileIfPresent(dir, name) {
+  try {
+    return await dir.getFileHandle(name);
+  } catch (e) {
+    if (e.name !== "NotFoundError") throw e;
+    return null;
+  }
+}
+
+// Размер — только быстрая проверка. Большие видео сравниваем по частям.
+async function equalFiles(a, b) {
+  if (a.size !== b.size) return false;
+  for (let i = 0; i < a.size; i += WRITE_CHUNK) {
+    const bytes = async (f) => new Uint8Array(await f.slice(i, i + WRITE_CHUNK).arrayBuffer());
+    const x = await bytes(a), y = await bytes(b);
+    if (x.some((v, j) => v !== y[j])) return false;
+  }
+  return true;
+}
+
+async function copyChecked(h, dst) {
+  const file = await h.getFile();
+  const w = await dst.createWritable();
+  try {
+    await w.write(file);
+    await w.close();
+  } catch (e) {
+    await w.abort().catch(() => {});
+    throw e;
+  }
+  if (!(await equalFiles(await h.getFile(), await dst.getFile()))) {
+    throw new Error("Не удалось проверить копию файла " + h.name);
+  }
+}
+
+// Для архива подбираем свободное имя. В остальных случаях чужое назначение не трогаем.
+async function moveFile(dir, name, targetDir, newName, unique = false) {
   const h = await dir.getFileHandle(name);
+  const base = newName;
+  for (let i = 2; ; i++) {
+    const dst = await fileIfPresent(targetDir, newName);
+    if (!dst) break;
+    if (await h.isSameEntry(dst)) return;
+    if (!unique) throw new Error("Имя файла уже занято: " + newName);
+    newName = base.replace(/(\.[^.]+)?$/, " (" + i + ")$1");
+  }
   if (h.move && moveFails < 3) {
     try {
       await (targetDir === dir ? h.move(newName) : h.move(targetDir, newName));
       moveFails = 0;
       return;
     } catch {
-      moveFails++; // пробуем копированием
+      moveFails++;
     }
   }
   await onDisk(async () => {
-    const file = await h.getFile();
-    const nh = await targetDir.getFileHandle(newName, { create: true });
-    const w = await nh.createWritable();
-    await w.write(file);
-    await w.close();
+    if (await fileIfPresent(targetDir, newName)) throw new Error("Имя файла уже занято: " + newName);
+    const dst = await targetDir.getFileHandle(newName, { create: true });
+    await copyChecked(h, dst);
+    await dir.removeEntry(name);
   });
-  await dir.removeEntry(name);
 }
 
 async function moveDir(parent, oldName, newName) {
   const h = await parent.getDirectoryHandle(oldName);
+  if (await hasDir(parent, newName)) {
+    if (await h.isSameEntry(await parent.getDirectoryHandle(newName))) return;
+    throw new Error("Папка уже существует: " + newName);
+  }
   if (h.move) {
     try {
       await h.move(newName);
@@ -309,12 +361,15 @@ async function moveDir(parent, oldName, newName) {
   const target = await parent.getDirectoryHandle(newName, { create: true });
   async function copyInto(src, dst) {
     for await (const [name, e] of src.entries()) {
-      if (e.kind === "directory") await copyInto(e, await dst.getDirectoryHandle(name, { create: true }));
-      else await moveFile(src, name, dst, name);
+      checkCancel();
+      if (e.kind === "directory") {
+        await copyInto(e, await dst.getDirectoryHandle(name, { create: true }));
+        await src.removeEntry(name);
+      } else await moveFile(src, name, dst, name);
     }
   }
   await copyInto(h, target);
-  await parent.removeEntry(oldName, { recursive: true });
+  await parent.removeEntry(oldName); // если что-то осталось, браузер сохранит папку и сообщит об ошибке
 }
 
 // Разделы тоже нумеруются: если раздел сдвинулся, переименовываем его папку.
@@ -332,6 +387,7 @@ async function renumberSections(rootFolder, step = () => {}) {
     const old = dirs.find((d) => !wanted.has(d) && /^\d+ /.test(d) &&
       (title(d) === title(s.dir) || (s.alt && title(d) === title(s.alt))));
     if (!old) continue;
+    if (!(await sectionDir(await rootDir.getDirectoryHandle(old)))) continue;
     step(`Переименовываю папку раздела «${old}» → «${s.dir}»…`);
     await moveDir(rootDir, old, s.dir);
     dirs.splice(dirs.indexOf(old), 1, s.dir);
@@ -340,27 +396,43 @@ async function renumberSections(rootFolder, step = () => {}) {
   return moved;
 }
 
-// Сверяет папку с текущей доской: переименовывает сдвинувшиеся файлы,
-// убирает в отдельную папку файлы пинов, которых на доске больше нет,
-// и возвращает список того, что нужно скачать.
-// Папка «Отдельные пины»: только пропускаем уже скачанное (узнаём по id в конце имени),
-// ничего не переименовываем и не убираем — там копятся пины с разных досок.
+// Ищем видео во всех папках до выбора обложки.
+function suitable(files, m) {
+  if (m.kind !== "video" && m.kind !== "hls") return files;
+  return files.filter((f) => VIDEO_EXT.test(f.name));
+}
+
+// У HLS без .ts сначала ищем mp4. Если его нет, повторно используем
+// обложку, в том числе когда её сохранили в режиме «Только обложку».
+function useExistingCover(m, name) {
+  if (m.kind === "hls" && m.noTs && name && !VIDEO_EXT.test(name)) m.existingCover = name;
+}
+
+// «Отдельные пины»: ничего не переименовываем и не убираем.
 async function syncSingles(folder, dir, stats) {
   // имя файла: «<название> - <id>» или «<id>» (+ _01 у карусели); id бывает и буквенным
   const tail = (stem) => (stem.includes(" - ") ? stem.slice(stem.lastIndexOf(" - ") + 3) : stem);
-  const have = new Map(); // id (+ _01) -> имя файла
+  const have = new Map();
   for await (const [name, h] of dir.entries()) {
-    if (h.kind !== "file" || name.endsWith(".crswap")) continue;
-    have.set(tail(name.replace(/\.[^.]+$/, "")), name);
+    if (h.kind !== "file") continue;
+    if (name.endsWith(".crswap")) { await dir.removeEntry(name).catch(() => {}); continue; }
+    if (!MEDIA_EXT.test(name) || !(await h.getFile()).size) continue;
+    const key = tail(name.replace(/\.[^.]+$/, ""));
+    if (!have.has(key)) have.set(key, []);
+    have.get(key).push(h);
   }
   const jobs = [];
   for (const pin of folder.pins) {
     pin.files = pin.media.map(() => null);
     pin.media.forEach((m, k) => {
+      if (m.skip) return;
       stats.total++;
       const key = tail(m.stem);
-      if (key && have.has(key)) {
-        pin.files[k] = have.get(key);
+      const files = have.get(key) || [];
+      const [match] = suitable(files, m);
+      if (!match) useExistingCover(m, files[0]?.name);
+      if (match) {
+        pin.files[k] = match.name;
         stats.done++;
       } else {
         jobs.push({ dir, pin, k, m });
@@ -428,6 +500,30 @@ function numberPins(pins, mine, have, order = "old", gaps = true) {
   });
 }
 
+async function previousPins(dir) {
+  const gallery = await hasDir(dir, GALLERY_DIR) && await dir.getDirectoryHandle(GALLERY_DIR);
+  const pins = (gallery && await readJson(gallery, "pins.json")) || await readJson(dir, "pins.json");
+  return Array.isArray(pins) ? pins : [];
+}
+
+async function sectionDir(dir) {
+  return await hasDir(dir, PINS_DIR) || (await previousPins(dir)).length > 0;
+}
+
+function rememberKeys(pins, known) {
+  for (const p of pins) {
+    if (!p.id || !Array.isArray(p.files)) continue;
+    const id = String(p.id);
+    known.add(id);
+    for (const name of p.files) {
+      if (typeof name !== "string" || !MEDIA_EXT.test(name)) continue;
+      const stem = name.replace(/\.[^.]+$/, "");
+      const key = stem.startsWith(id + "_") ? stem : restOf(stem);
+      if (key.startsWith(id + "_") && /^\d{2,}$/.test(key.slice(id.length + 1))) known.add(key);
+    }
+  }
+}
+
 // Сверяет папки доски с текущей доской и возвращает список того, что нужно скачать.
 // Файлы пина ищутся во всех папках доски: в корне и в папках разделов (если качается вся доска,
 // то и в папках прежних разделов). Так пин, перешедший в другой раздел, и файлы после смены настроек
@@ -441,12 +537,21 @@ async function syncBoard(board, stats, step = () => {}, keepMissing = false) {
   if (folders[0].single) return syncSingles(folders[0], await getDir(folders[0].path), stats);
 
   const places = new Map(); // путь -> папка (доски, раздела или прежнего раздела)
-  for (const f of folders) places.set(f.path, await getDir(f.path));
+  for (const f of folders) {
+    const dir = await getDir(f.path);
+    for (const other of places.values()) {
+      if (await dir.isSameEntry(other)) throw new Error("У двух разделов одна папка: " + f.path);
+    }
+    places.set(f.path, dir);
+  }
   if (!board.folders[0].skip) {
     const rootDir = await getDir(board.root);
     for await (const [name, h] of rootDir.entries()) {
       const path = `${board.root}/${name}`;
-      if (h.kind === "directory" && /^\d+ /.test(name) && !places.has(path)) places.set(path, h);
+      if (h.kind !== "directory" || !/^\d+ /.test(name) || places.has(path) || !(await sectionDir(h))) continue;
+      let same = false;
+      for (const dir of places.values()) if (await dir.isSameEntry(h)) { same = true; break; }
+      if (!same) places.set(path, h);
     }
   }
   board.leftovers = [...places.keys()].filter((p) => !folders.some((f) => f.path === p));
@@ -469,6 +574,16 @@ async function syncBoard(board, stats, step = () => {}, keepMissing = false) {
   // ключи пинов этой доски — по ним узнаются файлы с буквенными id и файлы без номера
   const known = new Set();
   for (const f of folders) for (const pin of f.pins) for (const m of pin.media) known.add(m.key || restOf(m.stem));
+  const oldOrder = new Map();
+  for (const [path, dir] of places) {
+    const pins = await previousPins(dir);
+    rememberKeys(pins, known);
+    // В старом board.json порядка нет. В pins.json пины всегда в порядке доски.
+    if (pins.length > 1 && pins[0].n && pins.at(-1).n) {
+      oldOrder.set(path, pins[0].n < pins.at(-1).n ? "board" : "old");
+    }
+  }
+  board.known = known;
 
   const have = new Map(); // ключ пина -> [{ dir, name }]
   for (const dir of owner.keys()) {
@@ -491,9 +606,24 @@ async function syncBoard(board, stats, step = () => {}, keepMissing = false) {
     const dir = pinDirs.get(folder.path);
     // номер сохраняется только у файлов, которые уже лежат в «_пины» этой папки: остальные всё равно
     // переезжают, и им можно бесплатно дать номер по порядку
-    if (board.numbering) numberPins(folder.pins, (d) => d === dir, have, board.order, board.gaps);
+    if (board.numbering && !keepMissing) {
+      const changed = oldOrder.has(folder.path) && oldOrder.get(folder.path) !== board.order;
+      numberPins(folder.pins, (d) => d === dir, have, board.order, board.gaps && !changed);
+    }
+    let last = 0;
+    if (board.numbering && keepMissing) {
+      for (const files of have.values()) for (const f of files) {
+        const match = f.name.match(/^(\d{4,7})_/);
+        if (match) last = Math.max(last, +match[1]);
+      }
+    }
     for (const pin of folder.pins) {
       pin.files = pin.media.map(() => null);
+      if (pin.incomplete) continue;
+      if (keepMissing && board.numbering) {
+        pin.n = ++last;
+        for (const m of pin.media) m.stem = String(last).padStart(4, "0") + "_" + m.key;
+      }
       pin.media.forEach((m, k) => {
         const key = m.key || restOf(m.stem);
         const found = have.get(key);
@@ -504,16 +634,27 @@ async function syncBoard(board, stats, step = () => {}, keepMissing = false) {
           jobs.push({ dir, pin, k, m });
           return;
         }
-        const here = found.filter((f) => f.dir === dir);
-        const keep = here.find((f) => f.name.startsWith(m.stem + ".")) || here[0] || found[0];
-        const ext = keep.name.slice(keep.name.lastIndexOf("."));
-        // раньше вместо видео сохранили обложку, а теперь нужно видео: качаем, обложку потом удаляем
-        if ((m.kind === "video" || m.kind === "hls") && !VIDEO_EXT.test(ext)) {
-          jobs.push({ dir, pin, k, m, replace: found });
+        if (keepMissing) {
+          stats.done++;
           return;
         }
-        const target = m.stem + ext;
+        const candidates = suitable(found, m);
+        const fallback = !candidates.length && m.kind === "hls" && m.noTs;
+        if (!candidates.length && !fallback) {
+          // Обложку оставляем до следующей сверки: тогда она попадёт в архив.
+          jobs.push({ dir, pin, k, m });
+          return;
+        }
+        const options = fallback ? found : candidates;
+        const here = options.filter((f) => f.dir === dir);
+        const keep = here.find((f) => f.name.startsWith(m.stem + ".")) || here[0] || options[0];
+        const target = m.stem + keep.name.slice(keep.name.lastIndexOf("."));
         renames.push({ keep, dir, target, extra: found.filter((f) => f !== keep) });
+        if (fallback) {
+          useExistingCover(m, target);
+          jobs.push({ dir, pin, k, m });
+          return;
+        }
         pin.files[k] = target;
         stats.done++;
       });
@@ -541,11 +682,13 @@ async function syncBoard(board, stats, step = () => {}, keepMissing = false) {
   const missing = [...have.values()].flat();
   const away = keepMissing ? [] : missing;
   if (keepMissing) stats.kept += missing.length;
-  const sizeOf = async (f) => (await (await f.dir.getFileHandle(f.name)).getFile()).size;
-  await pool(renames.filter((r) => r.extra.length), FILE_OPS_PARALLEL, async (r) => {
-    const keepSize = await sizeOf(r.keep);
+  await pool(renames.filter((r) => r.extra.length), FILE_OPS_PARALLEL, async (r, _, signal) => {
+    const keep = await r.keep.dir.getFileHandle(r.keep.name);
     for (const extra of r.extra) {
-      if ((await sizeOf(extra)) === keepSize) {
+      if (signal?.aborted) throw new Cancelled("отменено");
+      const h = await extra.dir.getFileHandle(extra.name);
+      if (await h.isSameEntry(keep)) continue;
+      if (await equalFiles(await keep.getFile(), await h.getFile())) {
         await extra.dir.removeEntry(extra.name);
         stats.dupes++;
       } else {
@@ -555,16 +698,23 @@ async function syncBoard(board, stats, step = () => {}, keepMissing = false) {
     step(`Убираю повторяющиеся файлы пинов: удалено ${stats.dupes}`);
   });
   let n = 0;
-  await pool(away, FILE_OPS_PARALLEL, async (f) => {
-    await moveFile(f.dir, f.name, await openRemoved(f.dir), f.name);
+  // Из корня и «_пины» могут прийти одинаковые имена. Выбираем их по очереди.
+  for (const f of away) {
+    checkCancel();
+    await moveFile(f.dir, f.name, await openRemoved(f.dir), f.name, true);
     stats.removed++;
     step(`Убираю файлы пинов, которых больше нет на доске: ${++n} из ${away.length}`);
-  });
-  // в имени есть id пина, поэтому новое имя не может быть занято другим пином
+  }
+  // На Windows имена двух разных пинов могут отличаться только регистром.
   const moves = renames.filter((r) => r.keep.dir !== r.dir || r.keep.name !== r.target);
   let m = 0;
   await pool(moves, FILE_OPS_PARALLEL, async (r) => {
-    await moveFile(r.keep.dir, r.keep.name, r.dir, r.target);
+    await navigator.locks.request("pinboard-file:" + r.target.toLowerCase(), async () => {
+      checkCancel();
+      const dst = await fileIfPresent(r.dir, r.target);
+      if (dst && !(await dst.getFile()).size) await moveFile(r.dir, r.target, r.dir, r.target + ".empty", true);
+      await moveFile(r.keep.dir, r.keep.name, r.dir, r.target);
+    });
     stats.renamed++;
     step(`Переименовываю и переношу файлы: ${++m} из ${moves.length}`);
   });
@@ -578,12 +728,24 @@ async function removeLeftover(path) {
   const parent = await getDir(path.slice(0, i));
   const name = path.slice(i + 1);
   const dir = await parent.getDirectoryHandle(name);
-  const service = { [GALLERY_DIR]: [README_TXT, "index.html", GALLERY_HTML, "pins.json", BOARD_INFO], [REMOVED_DIR]: [README_TXT], [PINS_DIR]: [] };
-  for await (const [n, h] of dir.entries()) {
-    if (h.kind === "file" || !service[n]) return;
-    for await (const [n2, h2] of h.entries()) if (h2.kind !== "file" || !service[n].includes(n2)) return;
+  // Не удаляем дерево целиком: внутри могут оказаться пользовательские файлы.
+  const service = new Map([
+    [PINS_DIR, []],
+    [GALLERY_DIR, [README_TXT, GALLERY_HTML, "index.html", "pins.json", BOARD_INFO]],
+    [REMOVED_DIR, [README_TXT]],
+  ]);
+  const files = [], dirs = [];
+  for await (const [sub, h] of dir.entries()) {
+    if (h.kind !== "directory" || !service.has(sub)) return;
+    dirs.push(sub);
+    for await (const [n, file] of h.entries()) {
+      if (file.kind !== "file" || !service.get(sub).includes(n)) return;
+      files.push([h, n]);
+    }
   }
-  await parent.removeEntry(name, { recursive: true });
+  for (const [h, n] of files) await removeGenerated(h, n);
+  for (const sub of dirs) await dir.removeEntry(sub);
+  await parent.removeEntry(name);
   dirCache.delete(path);
 }
 
@@ -605,8 +767,14 @@ const withCancel = (signal) => (activeSignal ? AbortSignal.any([signal, activeSi
 
 const sleep = async (ms) => {
   await new Promise((r) => {
-    const t = setTimeout(r, ms);
-    if (activeSignal) activeSignal.addEventListener("abort", () => { clearTimeout(t); r(); }, { once: true });
+    const signal = activeSignal;
+    const finish = () => {
+      clearTimeout(t);
+      if (signal) signal.removeEventListener("abort", finish);
+      r();
+    };
+    const t = setTimeout(finish, ms);
+    if (signal) signal.addEventListener("abort", finish, { once: true });
   });
   checkCancel();
 };
@@ -647,38 +815,66 @@ async function readAll(resp) {
   return new Blob(parts);
 }
 
+// createWritable публикует данные только при close. До этого момента имя может
+// остаться пустым после сбоя. Не затираем даже такой файл.
+async function writeMedia(dir, name, fill) {
+  return navigator.locks.request("pinboard-file:" + name.toLowerCase(), async () => {
+    const old = await fileIfPresent(dir, name);
+    if (old) {
+      if ((await old.getFile()).size) throw new Error("Имя файла уже занято: " + name);
+      await moveFile(dir, name, dir, name + ".empty", true);
+    }
+    let w;
+    try {
+      const h = await dir.getFileHandle(name, { create: true });
+      w = await h.createWritable();
+      await fill(w);
+      checkCancel();
+      await onDisk(() => w.close());
+    } catch (e) {
+      if (w) await w.abort().catch(() => {});
+      throw e;
+    }
+  });
+}
+
 async function writeResponse(dir, name, resp) {
-  const fh = await dir.getFileHandle(name, { create: true });
-  const w = await fh.createWritable();
-  let parts = [], size = 0;
-  const flush = async () => {
-    if (!size) return;
-    const blob = new Blob(parts);
-    parts = [];
-    size = 0;
-    await onDisk(() => w.write(blob));
-  };
-  try {
+  let received = false;
+  await writeMedia(dir, name, async (w) => {
+    let parts = [], size = 0;
+    const flush = async () => {
+      if (!size) return;
+      received = true;
+      const blob = new Blob(parts);
+      parts = [];
+      size = 0;
+      await onDisk(() => w.write(blob));
+    };
     await readBody(resp, async (chunk) => {
       parts.push(chunk);
       size += chunk.byteLength;
       if (size >= WRITE_CHUNK) await flush();
     });
     await flush();
-    await onDisk(() => w.close()); // при закрытии браузер переносит готовый файл на место
-  } catch (e) {
-    try { await w.abort(); } catch { /* уже закрыт */ }
-    try { await dir.removeEntry(name); } catch { /* нет файла */ }
-    throw e;
-  }
+    if (!received) throw new Error("Сервер вернул пустой файл");
+  });
+}
+
+async function removeGenerated(dir, name) {
+  if (await fileIfPresent(dir, name)) await dir.removeEntry(name);
 }
 
 async function writeText(dir, name, text) {
-  await onDisk(async () => {
-    const fh = await dir.getFileHandle(name, { create: true });
-    const w = await fh.createWritable();
-    await w.write(text);
-    await w.close();
+  await navigator.locks.request("pinboard-service:" + name, async () => {
+    const blob = new Blob([text]);
+    const old = await fileIfPresent(dir, name);
+    if (old && await equalFiles(await old.getFile(), blob)) return;
+    await onDisk(async () => {
+      const fh = old || await dir.getFileHandle(name, { create: true });
+      const w = await fh.createWritable();
+      await w.write(blob);
+      await w.close();
+    });
   });
 }
 
@@ -690,9 +886,8 @@ async function get(url) {
     checkCancel();
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), CONNECT_TIMEOUT);
-    if (activeSignal) activeSignal.addEventListener("abort", () => ctrl.abort(), { once: true });
     try {
-      const r = await fetch(url, { signal: ctrl.signal });
+      const r = await fetch(url, { signal: withCancel(ctrl.signal) });
       clearTimeout(timer);
       if (r.ok) {
         r._ctrl = ctrl; // чтобы оборвать загрузку, если данные перестанут идти
@@ -732,6 +927,8 @@ async function saveHls(dir, m) {
   const stem = m.stem;
   let url = m.url;
   const base = url.split("?")[0];
+  const mark = "hls-cover:" + base;
+  if (m.existingCover && await idb("readonly", (s) => s.get(mark))) return m.existingCover;
   for (const guess of [
     base.replace("/hls/", "/expMp4/").replace(".m3u8", "_720w.mp4"),
     base.replace("/hls/", "/720p/").replace(".m3u8", ".mp4"),
@@ -743,13 +940,17 @@ async function saveHls(dir, m) {
   }
   // склейка в .ts выключена в настройках — сохраняем обложку видео
   if (m.noTs) {
-    if (!m.cover) throw new Error("у видео есть только поток HLS, а склейка в .ts выключена в настройках");
-    const name = stem + extOf(m.cover, "image");
-    await writeResponse(dir, name, await get(m.cover));
+    let name = m.existingCover;
+    if (!name) {
+      if (!m.cover) throw new Error("у видео есть только поток HLS, а склейка в .ts выключена в настройках");
+      name = stem + extOf(m.cover, "image");
+      await writeResponse(dir, name, await get(m.cover));
+    }
+    await idb("readwrite", (s) => s.put(true, mark)).catch(() => {});
     return name;
   }
   // запасной вариант — склеиваем поток в .ts (открывается в VLC и большинстве плееров)
-  const text =async (u) => (await readAll(await get(u))).text();
+  const text = async (u) => (await readAll(await get(u))).text();
   let playlist = await text(url);
   if (playlist.includes("#EXT-X-STREAM-INF")) {
     let best = null, bw = -1;
@@ -763,20 +964,15 @@ async function saveHls(dir, m) {
   }
   const segs = playlist.split(/\r?\n/).filter((l) => l && !l.startsWith("#")).map((l) => new URL(l, url).href);
   const name = stem + ".ts";
-  const fh = await dir.getFileHandle(name, { create: true });
-  const w = await fh.createWritable();
-  try {
+  if (!segs.length) throw new Error("Пустой список фрагментов видео");
+  await writeMedia(dir, name, async (w) => {
     for (const s of segs) {
       checkCancel();
       const seg = await readAll(await get(s));
+      if (!seg.size) throw new Error("Пустой фрагмент видео");
       await onDisk(() => w.write(seg));
     }
-    await onDisk(() => w.close());
-  } catch (e) {
-    try { await w.abort(); } catch { /* */ }
-    try { await dir.removeEntry(name); } catch { /* нет файла */ }
-    throw e;
-  }
+  });
   return name;
 }
 
@@ -1035,9 +1231,9 @@ const GALLERY_JS = `
 // Наборов два у доски с убранными пинами: «На доске» и «Убраны с доски» — переключаются вкладками.
 function galleryHtml(view) {
   const sets = view.sets.filter((set, i) => i === 0 || set.pins.length);
-  const data = JSON.stringify({ sets }).replace(/</g, "\u003c");
+  const data = JSON.stringify({ sets }).replace(/</g, "\\u003c");
   const secs = (view.subfolders || []).map((s) =>
-    `<a href="../${esc(encodeURI(s.dir))}/${GALLERY_DIR}/${GALLERY_HTML}">${esc(s.name)}</a>`).join("");
+    `<a href="../${esc(encodeURIComponent(s.dir))}/${GALLERY_DIR}/${GALLERY_HTML}">${esc(s.name)}</a>`).join("");
   const date = new Date().toLocaleDateString("ru-RU", { day: "numeric", month: "long", year: "numeric" });
   const meta = [view.user ? esc(view.user) : "", `пинов: ${sets[0].pins.length}`, `обновлено ${date}`,
     view.url ? `<a href="${esc(view.url)}" target="_blank" rel="noopener">Открыть на Pinterest</a>` : ""].filter(Boolean).join(" · ");
@@ -1068,7 +1264,7 @@ const pinLink = (id) => `https://www.pinterest.com/pin/${id}/`;
 async function pinsFromDir(dir, parse, newest) {
   const byId = new Map();
   for await (const [name, h] of dir.entries()) {
-    if (h.kind !== "file" || !MEDIA_EXT.test(name)) continue;
+    if (h.kind !== "file" || !MEDIA_EXT.test(name) || !(await h.getFile()).size) continue;
     const info = parse(name.replace(/\.[^.]+$/, ""));
     if (!info) continue;
     let p = byId.get(info.id);
@@ -1088,8 +1284,9 @@ async function pinsFromDir(dir, parse, newest) {
 }
 
 // «_убраны с доски»: 0001_<id>.jpg, <id>.jpg, …_01 у карусели
-const parseRemoved = (stem) => {
-  const key = pinKey(stem);
+const parseRemoved = (stem, known) => {
+  stem = stem.replace(/ \(\d+\)$/, "");
+  const key = pinKey(stem, known) || (/^[\w-]{10,}$/.test(stem) ? stem : null);
   if (!key) return null;
   const id = idOfKey(key);
   const m = stem.match(/^(\d+)_/);
@@ -1103,9 +1300,9 @@ const parseSingle = (stem) => {
 
 const REMOVED_NOTE = "Пины, которых больше нет на доске. Расширение их не удаляет — решите сами, нужны ли они.";
 
-async function removedPins(dir) {
+async function removedPins(dir, known) {
   try {
-    return await pinsFromDir(await dir.getDirectoryHandle(REMOVED_DIR), parseRemoved, false);
+    return await pinsFromDir(await dir.getDirectoryHandle(REMOVED_DIR), (stem) => parseRemoved(stem, known), false);
   } catch {
     return [];
   }
@@ -1116,7 +1313,7 @@ async function writeSinglesGallery(path, enabled) {
   const dir = await getDir(path);
   const gallery = await dir.getDirectoryHandle(GALLERY_DIR, { create: true });
   if (!enabled) {
-    await gallery.removeEntry(GALLERY_HTML).catch(() => {});
+    await removeGenerated(gallery, GALLERY_HTML);
     return;
   }
   const pins = await pinsFromDir(dir, parseSingle, true);
@@ -1202,8 +1399,13 @@ function applySettings(board, s) {
   const video = (m) => {
     if (m.kind !== "video" && m.kind !== "hls") return;
     if (s.video === "skip") m.skip = true;
-    else if (s.video === "cover" && m.cover) Object.assign(m, { kind: "image", url: m.cover });
-    else if (m.kind === "hls" && !s.hlsTs) m.noTs = true;
+    else if (s.video === "cover") {
+      if (m.cover) Object.assign(m, { kind: "image", url: m.cover });
+      else {
+        m.skip = true;
+        board.noCover = (board.noCover || 0) + 1;
+      }
+    } else if (m.kind === "hls" && !s.hlsTs) m.noTs = true;
   };
   if (!folders[0] || folders[0].single) {
     for (const pin of folders[0] ? folders[0].pins : []) {
@@ -1261,13 +1463,56 @@ function applySettings(board, s) {
   return board;
 }
 
-// Название папки доски поменялось только из-за настройки «Спецсимволы в именах» — переименовываем
-// прежнюю папку, а не качаем доску заново рядом.
-async function renameRoot(board, step) {
-  if (!board.rootAlt || board.rootAlt === board.root) return;
-  if ((await hasDir(root, board.root)) || !(await hasDir(root, board.rootAlt))) return;
-  step(`Переименовываю папку «${board.rootAlt}» → «${board.root}»…`);
-  await moveDir(root, board.rootAlt, board.root);
+async function boardInfo(name) {
+  if (!name || !(await hasDir(boardRoot, name))) return null;
+  const dir = await boardRoot.getDirectoryHandle(name);
+  if (!(await hasDir(dir, GALLERY_DIR))) return null;
+  const h = await fileIfPresent(await dir.getDirectoryHandle(GALLERY_DIR), BOARD_INFO);
+  return h ? JSON.parse(await (await h.getFile()).text()) : null;
+}
+
+function changeRoot(board, name) {
+  for (const f of board.folders) f.path = name + f.path.slice(board.root.length);
+  board.root = name;
+}
+
+// До любого переименования проверяем обе папки: после замены спецсимволов
+// разные названия у одного автора могут совпасть.
+async function prepareRoot(board) {
+  let info = await boardInfo(board.root);
+  const conflict = (v) => v && v.id && String(v.id) !== String(board.id);
+  if (conflict(info)) {
+    changeRoot(board, board.root + " (" + board.id + ")");
+    info = await boardInfo(board.root);
+    if (conflict(info)) throw new Error("Папка принадлежит другой доске: " + board.root);
+  }
+  if (board.rootAlt && board.rootAlt !== board.root && !(await hasDir(boardRoot, board.root))) {
+    const alt = await boardInfo(board.rootAlt);
+    if (alt && alt.id && !conflict(alt)) {
+      board.renameFrom = board.rootAlt;
+      info = alt;
+    }
+  }
+  board.previous = info;
+  const section = board.section && info && ((info.sections || [info]).find((s) => s.section === board.section));
+  const order = (section || info)?.order;
+  if (order && order !== board.order) board.gaps = false;
+  if (board.section && !board.expected) {
+    const path = board.folders[1].path.split("/").pop();
+    const base = await boardRoot.getDirectoryHandle(board.renameFrom || board.root, { create: true });
+    let previous = path;
+    if (!(await hasDir(base, previous))) {
+      const title = path.replace(/^\d+ /, "");
+      for await (const [name, h] of base.entries()) {
+        if (h.kind === "directory" && /^\d+ /.test(name) && name.replace(/^\d+ /, "") === title) {
+          previous = name;
+          break;
+        }
+      }
+    }
+    const pins = await hasDir(base, previous) ? await previousPins(await base.getDirectoryHandle(previous)) : [];
+    board.expected = Math.max(section?.found || 0, pins.length);
+  }
 }
 
 async function downloadBoard(board, view) {
@@ -1278,7 +1523,9 @@ async function downloadBoard(board, view) {
   dirCache.clear(); // папки разделов могли переименоваться
   const stats = { total: 0, done: 0, renamed: 0, removed: 0, dupes: 0, kept: 0 };
   // Pinterest отдал заметно меньше пинов, чем на доске (не вошли в аккаунт, мешал VPN, сбой сайта)
-  const partial = !!(board.expected && board.found < board.expected * PARTIAL_SHARE);
+  if (!board.folders[0].single) await prepareRoot(board);
+  const incomplete = board.folders.flatMap((f) => f.pins).filter((p) => p.incomplete);
+  const partial = incomplete.length > 0 || !!(board.expected && board.found < board.expected * PARTIAL_SHARE);
   // сверка большой доски может идти долго — показываем каждый шаг, а не одну надпись
   let lastStep = 0;
   const step = (text) => {
@@ -1288,46 +1535,46 @@ async function downloadBoard(board, view) {
     lastStep = now;
     view.status(text);
   };
-  await renameRoot(board, step);
+  if (board.renameFrom) {
+    if (partial) changeRoot(board, board.renameFrom);
+    else await moveDir(boardRoot, board.renameFrom, board.root);
+  }
   dirCache.clear();
-  await renumberSections(board.folders[0], step);
+  if (!partial) await renumberSections(board.folders[0], step);
   checkCancel();
   const jobs = await syncBoard(board, stats, step, partial);
   const total = stats.total;
-  let done = stats.done, failed = 0;
+  let done = stats.done, failed = 0, fresh = 0;
   const notes = [];
+  if (partial) notes.push("Данные неполные. Добавляем только новые файлы, номера и галерею сохраняем");
+  if (incomplete.length) notes.push("не удалось уточнить состав пинов: " + incomplete.length);
+  if (board.noCover) notes.push("пропущено видео без обложки: " + board.noCover);
+  for (const p of incomplete) view.error(p.link + " — не удалось уточнить состав пина");
   if (stats.done) notes.push(`уже было: ${stats.done}`);
   if (stats.renamed) notes.push(`переименовано и перенесено: ${stats.renamed}`);
   if (stats.removed) notes.push(`убрано в «${REMOVED_DIR}»: ${stats.removed}`);
   if (stats.dupes) notes.push(`удалено одинаковых копий: ${stats.dupes}`);
   if (stats.kept) notes.push(`оставлено на месте (Pinterest показал не все пины): ${stats.kept}`);
-  if (jobs.length) notes.push(`новых: ${jobs.length}`);
+  if (jobs.length) notes.push(`к скачиванию: ${jobs.length}`);
   view.note(notes.join(", "));
   view.update(done, total, failed);
 
-  let next = 0;
-  async function worker() {
-    while (next < jobs.length && !signal.aborted) {
-      const j = jobs[next++];
-      try {
-        const name = await saveWithRetry(j.dir, j.m);
-        j.pin.files[j.k] = name;
-        done++;
-        // видео вместо прежней обложки: обложка больше не нужна
-        for (const f of j.replace || []) {
-          if (f.dir !== j.dir || f.name !== name) await f.dir.removeEntry(f.name).catch(() => {});
-        }
-      } catch (e) {
-        if (signal.aborted) return; // отмена — не ошибка
-        failed++;
-        view.error(`${j.pin.link} — ${e.message || e}`);
-      }
-      view.update(done, total, failed);
+  await pool(jobs, PBD.withDefaults(s).parallel, async (j) => {
+    try {
+      const name = await saveWithRetry(j.dir, j.m);
+      j.pin.files[j.k] = name;
+      done++;
+      if (name !== j.m.existingCover) fresh++;
+    } catch (e) {
+      if (signal.aborted) throw new Cancelled("отменено");
+      failed++;
+      view.error(`${j.pin.link} — ${e.message || e}`);
     }
-  }
-  const parallel = PBD.withDefaults(s).parallel;
-  await Promise.all(Array.from({ length: parallel }, worker));
+    view.update(done, total, failed);
+  }, signal);
   checkCancel();
+  const result = { done, total, failed, fresh, partial, skipped: !total && !!board.folders[0].single };
+  if (partial) return result;
   view.status("Пишу галерею…");
 
   for (const path of board.leftovers || []) {
@@ -1340,14 +1587,9 @@ async function downloadBoard(board, view) {
       continue;
     }
     const dir = await getDir(folder.path);
-    // служебные файлы прошлых версий лежали рядом с картинками — убираем
-    for (const old of ["index.html", "pins.json"]) {
-      try { await dir.removeEntry(old); } catch { /* нет такого */ }
-    }
     const gallery = await dir.getDirectoryHandle(GALLERY_DIR, { create: true });
     await writeReadme(gallery, GALLERY_README);
     await writeReadme(await dir.getDirectoryHandle(REMOVED_DIR, { create: true }), REMOVED_README);
-    await gallery.removeEntry("index.html").catch(() => {}); // так галерея называлась до версии 1.7.0
     // у раздела — ссылка «← Вся доска», если вся доска тоже скачана
     const parent = folder !== board.folders[0] && !board.folders[0].skip ? `../../${GALLERY_DIR}/${GALLERY_HTML}` : "";
     if (s.gallery) {
@@ -1357,30 +1599,34 @@ async function downloadBoard(board, view) {
         title: folder.title, user: board.user, url: board.url, parentHref: parent, subfolders: folder.subfolders,
         sets: [
           { label: "На доске", dir: `../${encodeURI(PINS_DIR)}/`, pins },
-          { label: "Убраны с доски", note: REMOVED_NOTE, dir: `../${encodeURI(REMOVED_DIR)}/`, pins: await removedPins(dir) },
+          { label: "Убраны с доски", note: REMOVED_NOTE, dir: `../${encodeURI(REMOVED_DIR)}/`, pins: await removedPins(dir, board.known) },
         ],
       }));
     }
-    else await gallery.removeEntry(GALLERY_HTML).catch(() => {}); // галерея выключена в настройках
+    else await removeGenerated(gallery, GALLERY_HTML);
     const list = folder.pins.map((p) => ({ n: p.n, id: p.id, title: p.title, link: p.link, files: p.files.filter(Boolean) }));
     await writeText(gallery, "pins.json", JSON.stringify(list, null, 1));
   }
   await saveBoardInfo(board, { done, total, failed });
-  return { done, total, failed, fresh: jobs.length };
+  return result;
 }
 
 // _галерея/board.json: ссылка на доску — по ней доску можно обновить из списка «Мои доски».
 // Если скачивался один раздел, а доска уже записана целиком, запись не трогаем.
 async function saveBoardInfo(board, r) {
   if (!board.url || (board.folders[0] && board.folders[0].single)) return;
-  try {
-    const gallery = await (await getDir(board.root)).getDirectoryHandle(GALLERY_DIR, { create: true });
-    if (board.section && (await readJson(gallery, BOARD_INFO))) return;
-    await writeText(gallery, BOARD_INFO, JSON.stringify({
-      url: board.url, id: board.id, title: board.title, user: board.user, section: board.section || null,
-      files: r.total, failed: r.failed, updatedAt: Date.now(),
-    }, null, 1));
-  } catch { /* без записи доска просто не попадёт в список */ }
+  const gallery = await (await getDir(board.root)).getDirectoryHandle(GALLERY_DIR, { create: true });
+  const prev = board.previous;
+  if (board.section && prev && !prev.section) return;
+  const info = {
+    url: board.url, id: board.id, title: board.title, user: board.user, section: board.section || null,
+    files: r.done, total: r.total, failed: r.failed, updatedAt: Date.now(), order: board.order, found: board.found,
+  };
+  if (board.section) {
+    const sections = prev ? prev.sections || [prev] : [];
+    info.sections = [...sections.filter((s) => s.section !== board.section), { ...info }];
+  }
+  await writeText(gallery, BOARD_INFO, JSON.stringify(info, null, 1));
 }
 
 const BOARD_INFO = "board.json";
@@ -1465,7 +1711,7 @@ function flushNotify() {
     return;
   }
   const ok = items.filter((x) => x.r);
-  const bad = items.filter((x) => x.error || x.r.failed).length;
+  const bad = items.filter((x) => x.error || x.r.failed || x.r.partial).length;
   const fresh = ok.reduce((n, x) => n + x.r.fresh, 0);
   const nothing = ok.filter((x) => !x.r.fresh && !x.r.failed).length;
   const parts = [`Новых файлов: ${fresh}.`];
@@ -1476,7 +1722,9 @@ function flushNotify() {
 }
 
 function notifyResult(data, r) {
-  const single = data.folders[0] && data.folders[0].single;
+  const single = data.single;
+  if (r.skipped) return notify(data.title, "Пин пропущен согласно настройкам.");
+  if (r.partial) return notify(data.title, "Данные неполные. Добавлено файлов: " + r.fresh);
   const name = single ? data.title : `Доска «${data.title}»`;
   if (r.failed) notify(`${name} скачана с ошибками`, `Скачано ${r.done} из ${r.total}, не скачалось: ${r.failed}. Подробности — во вкладке загрузок.`);
   else if (!r.fresh && r.total) notify(`${name}: новых пинов нет`, `Всё уже было в папке (файлов: ${r.total}).`);
@@ -1501,36 +1749,12 @@ const seen = new Set();
 let running = false;
 let currentKey = null;
 let currentCtrl = null;
-// доски, отменённые кнопкой «Остановить», пока у них ещё собирались пины: когда они дойдут
-// до очереди, сразу убираем. Если доску потом запустят заново, отмена с неё снимается.
-const cancelledJobs = new Map(); // ключ -> время отмены
-chrome.storage.onChanged.addListener((ch, area) => {
-  if (area !== "local") return;
-  for (const [k, v] of Object.entries(ch)) {
-    const s = v.newValue;
-    if (k.startsWith("job:") && s && s.phase === "collect" && s.at > (cancelledJobs.get(k.slice(4)) || Infinity)) {
-      cancelledJobs.delete(k.slice(4));
-    }
-  }
-});
+let stops = 0;
 
-// «Остановить»: убрать всё из очереди, отменить текущую загрузку и доски, у которых ещё ищутся пины.
+// «Убрать всё» действует и на вкладку, которая держит блокировку очереди.
 async function stopAll() {
-  const now = Date.now();
-  const all = await chrome.storage.local.get(null);
-  for (const [k, v] of Object.entries(all)) {
-    if (k.startsWith("job:") && v && v.phase === "collect") {
-      cancelledJobs.set(k.slice(4), now);
-      await setJob(k.slice(4), { phase: "cancelled" });
-    }
-  }
-  for (const p of all.pending || []) {
-    if (p.key === currentKey && p.data) continue; // её отменяет currentCtrl
-    seen.add(p.key);
-    await setJob(p.job, { phase: "removed" });
-    await chrome.runtime.sendMessage({ type: "taken", key: p.key, dropped: true });
-  }
-  if (currentCtrl) currentCtrl.abort();
+  const reply = await chrome.runtime.sendMessage({ type: "stopCollecting" }).catch(() => null);
+  if (!reply?.ok) alert("Не удалось остановить загрузки. Повторите отмену.");
   renderQueue();
 }
 
@@ -1542,7 +1766,7 @@ const collecting = new Set(); // ключи строк очереди, у кот
 function startCollecting(p) {
   if (collecting.has(p.key)) return;
   collecting.add(p.key);
-  chrome.runtime.sendMessage({ type: "download", url: p.link, job: p.job }).catch(() => {});
+  chrome.runtime.sendMessage({ type: "download", url: p.link, job: p.job, key: p.key }).catch(() => {});
 }
 
 // Ждёт, пока у строки очереди появятся пины. Итог: "ok", "removed" (убрали из очереди) или текст ошибки.
@@ -1728,18 +1952,18 @@ let guidesChecked = false;
 async function writeGuides() {
   if (guidesChecked || !root) return;
   guidesChecked = true;
-  const mark = `${root.name}|${GUIDE_VERSION}`;
-  const { guides } = await chrome.storage.local.get("guides");
-  if (guides === mark) return;
-  for (const [src, name] of GUIDES) {
-    const blob = await (await fetch(chrome.runtime.getURL(src))).blob();
-    await onDisk(async () => {
-      const w = await (await root.getFileHandle(name, { create: true })).createWritable();
-      await w.write(blob);
-      await w.close();
-    });
-  }
-  await chrome.storage.local.set({ guides: mark });
+  const dir = root;
+  await navigator.locks.request("pinboard-guides", async () => {
+    const marks = await idb("readonly", (s) => s.get("guides")) || [];
+    for (const mark of marks) if (mark.version === GUIDE_VERSION && await dir.isSameEntry(mark.dir)) return;
+    for (const [src, name] of GUIDES) {
+      const blob = await (await fetch(chrome.runtime.getURL(src))).blob();
+      await writeText(dir, name, blob);
+    }
+    const current = marks.filter((m) => m.version === GUIDE_VERSION);
+    current.push({ dir, version: GUIDE_VERSION });
+    await idb("readwrite", (s) => s.put(current, "guides"));
+  });
 }
 
 async function run() {
@@ -1768,86 +1992,52 @@ async function hasWork() {
   return pending.some((p) => !seen.has(p.key));
 }
 
-// Если открыто несколько вкладок загрузок, очередь качает только одна — иначе они скачивали бы
-// одни и те же доски наперегонки. Та, что качает, каждые несколько секунд отмечается в хранилище.
-// Остальные ждут, только пока эта отметка свежая: зависшая или скрытая браузером страница
-// может держать очередь, не качая, — тогда её забираем.
+// Не отбираем блокировку у занятой вкладки: она заканчивает текущую доску
+// и только потом передаёт очередь следующей ожидающей вкладке.
 const QUEUE_LOCK = "pinboard-queue";
-const PAGE_ID = Math.random().toString(36).slice(2);
-const OWNER_FRESH_MS = 12000;
+const PAGE_ID = crypto.randomUUID();
 let ownQueue = false;
-let queueLost = false; // другая вкладка забрала очередь («Качать здесь») — эта перестаёт качать
+let yieldQueue = false;
 
-// очередь забрали: текущую загрузку прерываем, а саму доску оставляем в очереди — её докачает та вкладка
-function lostQueue() {
-  queueLost = true;
-  if (currentCtrl) currentCtrl.abort();
-}
-
-async function ownerAlive() {
-  try {
-    const { queueOwner: o } = await chrome.storage.local.get("queueOwner");
-    return !!(o && o.id !== PAGE_ID && Date.now() - o.at < OWNER_FRESH_MS);
-  } catch {
-    return false;
-  }
-}
+chrome.storage.onChanged.addListener((ch, area) => {
+  if (area === "local" && ownQueue && ch.queueRequest?.newValue?.owner === PAGE_ID) yieldQueue = true;
+});
 
 async function withQueueLock(fn) {
-  if (!navigator.locks) return fn();
-  if (ownQueue) return; // эта страница уже качает очередь
-  let done = false;
-  const body = async (lock) => {
-    if (!lock || done) return;
-    done = true;
-    ownQueue = true;
-    queueLost = false;
-    $("other").hidden = true;
-    const beat = () => chrome.storage.local.set({ queueOwner: { id: PAGE_ID, at: Date.now() } }).catch(() => {});
-    await beat();
-    const timer = setInterval(beat, 4000);
-    try {
-      await fn();
-    } finally {
-      clearInterval(timer);
-      ownQueue = false;
-      chrome.storage.local.remove("queueOwner").catch(() => {});
+  if (ownQueue) return;
+  const timer = setTimeout(() => { $("other").hidden = false; }, 1500);
+  $("otherGo").onclick = () => chrome.runtime.sendMessage({ type: "open", other: true });
+  $("otherTake").onclick = async () => {
+    const { queueOwner } = await chrome.storage.local.get("queueOwner");
+    if (queueOwner && queueOwner.id !== PAGE_ID) {
+      await chrome.storage.local.set({ queueRequest: { owner: queueOwner.id, at: Date.now() } });
+      $("otherTake").textContent = "После текущей доски…";
     }
   };
-  const request = (opts) => navigator.locks.request(QUEUE_LOCK, opts, body)
-    .catch((e) => { if (e && e.name === "AbortError") lostQueue(); });
-  await request({ ifAvailable: true });
-  if (done) return;
-  await new Promise((resolve) => {
-    let timer = null;
-    const take = () => {
-      if (done) return;
-      clearInterval(timer);
-      request({ steal: true }).then(resolve);
-    };
-    // «Качать здесь» — забрать очередь, даже если та вкладка ещё качает
-    $("otherTake").onclick = take;
-    $("otherGo").onclick = () => chrome.runtime.sendMessage({ type: "open", other: true });
-    const check = async () => {
-      if (done) return;
-      if (await ownerAlive()) {
-        $("other").hidden = false;
-      } else {
-        take();
-      }
-    };
-    // та вкладка закроется — замок освободится сам
-    request({}).then(() => {
-      if (done && !ownQueue) { clearInterval(timer); resolve(); }
-    });
-    setTimeout(check, 1500); // даём той вкладке отметиться, если она только начала
-    timer = setInterval(check, 5000);
+  await navigator.locks.request(QUEUE_LOCK, async () => {
+    clearTimeout(timer);
+    $("other").hidden = true;
+    $("otherTake").textContent = "Качать здесь";
+    ownQueue = true;
+    yieldQueue = false;
+    try {
+      await chrome.storage.local.set({ queueOwner: { id: PAGE_ID, at: Date.now() } });
+      await fn();
+    } finally {
+      ownQueue = false;
+      const { queueOwner } = await chrome.storage.local.get("queueOwner");
+      if (queueOwner?.id === PAGE_ID) await chrome.storage.local.remove("queueOwner");
+    }
   });
+  // Если ожидавшую вкладку успели закрыть, очередь всё равно продолжится.
+  if (yieldQueue) setTimeout(run, 0);
 }
 
 async function processQueue() {
-  while (!queueLost) {
+  while (!yieldQueue) {
+    const before = stops;
     const { pending = [] } = await chrome.storage.local.get("pending");
+    if (before !== stops) continue;
     let item = pending.find((p) => !seen.has(p.key));
     if (!item) break;
     seen.add(item.key);
@@ -1857,7 +2047,6 @@ async function processQueue() {
       startCollecting(item);
       const res = await waitFilled(item.key, item.job);
       currentKey = null;
-      if (queueLost) { seen.delete(item.key); break; }
       if (res === "removed") continue;
       if (res !== "ok") {
         const isPin = !!(item.job && /^(link|pin):/.test(item.job));
@@ -1874,12 +2063,17 @@ async function processQueue() {
       item = now.find((p) => p.key === item.key);
       if (!item) continue;
     }
-    if (item.job && cancelledJobs.has(item.job)) { // остановили, пока собирались пины
-      cancelledJobs.delete(item.job);
-      await setJob(item.job, { phase: "cancelled" });
-      await chrome.runtime.sendMessage({ type: "taken", key: item.key });
-      continue;
+    const saved = await loadRoot();
+    if (saved && (!root || !(await root.isSameEntry(saved)))) {
+      root = null;
+      if (!(await ensureRoot())) { seen.delete(item.key); break; }
+      guidesChecked = false;
+      writeGuides().catch(() => {});
+      if (typeof libraryReset === "function") libraryReset();
     }
+    if (before !== stops) continue;
+    boardRoot = root;
+    const data = { title: item.data.title, single: !!item.data.folders[0]?.single };
     currentKey = item.key;
     renderQueue();
 
@@ -1890,35 +2084,44 @@ async function processQueue() {
     const view = reportingView(boardView(item.data, () => ctrl.abort()), item.job);
     try {
       const r = await downloadBoard(item.data, view);
-      view.finish(r.fresh || r.failed || !r.total ? `Готово ${r.done} из ${r.total}`
+      view.finish(r.skipped ? "Пин пропущен согласно настройкам" : r.partial ? "Неполные данные, добавлено файлов: " + r.fresh
+        : r.fresh || r.failed || !r.total ? `Готово ${r.done} из ${r.total}`
         : `Новых пинов нет — все файлы (${r.total}) уже были в папке`, "done");
       if (view.final) view.final({ phase: "done", ...r });
-      finished.push({ data: item.data, r });
+      finished.push({ data, r });
       if (typeof libraryChanged === "function") libraryChanged();
     } catch (e) {
-      if (queueLost) {
-        view.finish("Загрузка продолжится в другой вкладке загрузок.", "cancelled");
-      } else if (ctrl.signal.aborted) {
+      if (ctrl.signal.aborted) {
         view.finish("Отменено. Уже скачанное осталось в папке, повторный запуск докачает остальное.", "cancelled");
         if (view.final) view.final({ phase: "cancelled" });
       } else {
         view.finish("Не удалось сохранить", "failed");
         view.error(e.message || String(e));
         if (view.final) view.final({ phase: "failed", text: e.message || String(e) });
-        finished.push({ data: item.data, error: e.message || String(e) });
+        finished.push({ data, error: e.message || String(e) });
       }
     } finally {
+      boardRoot = null;
       activeSignal = null;
       currentKey = null;
       currentCtrl = null;
     }
-    if (queueLost) { seen.delete(item.key); break; } // доска остаётся в очереди для той вкладки
     await chrome.runtime.sendMessage({ type: "taken", key: item.key });
   }
 }
 
 chrome.storage.onChanged.addListener((ch, area) => {
+  if (area === "local" && ch.collectEpoch) {
+    stops++;
+    if (currentCtrl) currentCtrl.abort();
+  }
   if (area === "local" && ch.pending) {
+    const keys = new Set((ch.pending.newValue || []).map((p) => p.key));
+    for (const p of ch.pending.oldValue || []) {
+      if (keys.has(p.key)) continue;
+      seen.delete(p.key);
+      collecting.delete(p.key);
+    }
     renderQueue();
     run();
     prefetch(); // у одной из досок собрались пины — можно начать следующую
@@ -2031,7 +2234,7 @@ async function getExtensionDir() {
   return dir;
 }
 
-$("updGo").addEventListener("click", async () => {
+async function performUpdate() {
   if (!release) return;
   if (currentKey && !confirm("Сейчас идёт загрузка. Она прервётся, а после обновления продолжится с того же места. Обновить?")) return;
   $("updGo").disabled = true;
@@ -2042,22 +2245,26 @@ $("updGo").addEventListener("click", async () => {
       // новые файлы уже на месте — достаточно перезапустить расширение
       await chrome.runtime.sendMessage({ type: "installing", version: dir.ahead });
       updStep(`В папке уже версия ${dir.ahead} — перезапускаю расширение…`);
-      setTimeout(() => chrome.runtime.reload(), 600);
+      chrome.runtime.reload();
       return;
     }
-    await chrome.runtime.sendMessage({ type: "installing", version: release.version });
-    await installUpdate(dir, release, (t) => updStep(t));
+    const version = await installUpdate(dir, release, (t) => updStep(t));
+    await chrome.runtime.sendMessage({ type: "installing", version });
     updStep("Готово. Перезапускаю расширение…");
-    setTimeout(() => chrome.runtime.reload(), 400);
+    chrome.runtime.reload();
   } catch (e) {
-    // чаще всего замену файлов блокирует антивирус — подсказываем, что делать
-    updStep(`${String(e.message || e).replace(/\.$/, "")}. Если папка выбрана верно, возможно, менять файлы расширения не даёт антивирус: ` +
-      "добавьте папку расширения (и при необходимости папку браузера) в исключения или отключите его на время обновления. " +
-      "Либо обновите расширение вручную — инструкция в README.", true);
+    const access = ["NotAllowedError", "SecurityError", "NoModificationAllowedError"].includes(e.name);
+    const hint = access ? " Проверьте права на запись и журнал блокировок антивируса." : "";
+    updStep((e.message || e) + hint + " При необходимости обновите вручную по инструкции в README.", true);
   } finally {
     $("updGo").disabled = false;
   }
-});
+}
+
+$("updGo").addEventListener("click", () => navigator.locks.request("pinboard-update", { ifAvailable: true }, (lock) => {
+  if (!lock) return updStep("Расширение уже обновляется в другой вкладке.");
+  return performUpdate();
+}));
 
 $("updClose").addEventListener("click", () => { $("upd").hidden = true; });
 
@@ -2066,8 +2273,11 @@ $("updClose").addEventListener("click", () => { $("upd").hidden = true; });
 $("reloadExt").addEventListener("click", async (e) => {
   e.preventDefault();
   if (currentKey && !confirm("Сейчас идёт загрузка. Она прервётся, а после перезапуска продолжится с того же места: уже скачанные файлы пропустятся. Перезапустить?")) return;
-  await chrome.storage.local.set({ reopenDownloader: true });
-  chrome.runtime.reload();
+  await navigator.locks.request("pinboard-update", { ifAvailable: true }, async (lock) => {
+    if (!lock) return alert("Дождитесь окончания обновления расширения.");
+    await chrome.storage.local.set({ reopenDownloader: true });
+    chrome.runtime.reload();
+  });
 });
 
 $("updCheck").addEventListener("click", async (e) => {
@@ -2087,6 +2297,13 @@ chrome.storage.onChanged.addListener((ch, area) => {
 
 (async () => {
   const { justUpdated, update } = await chrome.storage.local.get(["justUpdated", "update"]);
+  if (justUpdated && compareVersions(justUpdated.to, VERSION) > 0) {
+    await idb("readwrite", (s) => s.delete("extDir"));
+    await chrome.storage.local.remove("justUpdated");
+    showRelease(update);
+    updStep("После перезапуска версия не изменилась. Выберите папку загруженной в браузер копии расширения.", true);
+    return;
+  }
   if (justUpdated && justUpdated.to === VERSION) {
     await chrome.storage.local.remove("justUpdated");
     $("upd").hidden = false;

@@ -30,8 +30,11 @@ function serial(fn) {
 // Ставит доски и пины в очередь сразу все — строками, которые можно двигать и убирать.
 // Пины у каждой собираются, когда до неё доходит черёд.
 async function queueLinks(items) {
-  const r = await chrome.runtime.sendMessage({ type: "queueLinks", items }).catch(() => null);
-  return r || { added: 0, skipped: items.length };
+  try {
+    const r = await chrome.runtime.sendMessage({ type: "queueLinks", items });
+    if (r && Number.isInteger(r.added) && r.added + r.skipped === items.length) return r;
+  } catch { /* фоновый скрипт мог перезапуститься */ }
+  return { error: "Не удалось подтвердить добавление. Проверьте очередь и попробуйте ещё раз." };
 }
 
 const listBoards = (user) => serial(() => chrome.runtime.sendMessage({ type: "listBoards", user }));
@@ -46,7 +49,8 @@ function jobLabel(s) {
     case "sync": return { text: "Сверяю с уже скачанным…" };
     case "download": return { text: `Скачиваю ${s.done} из ${s.total}` + (s.failed ? `, ошибок: ${s.failed}` : "") };
     case "done":
-      if (s.failed) return { text: `Готово, не скачалось: ${s.failed}`, tone: "warn" };
+      if (s.failed) return { text: s.partial ? "Данные неполные, не скачалось: " + s.failed : "Готово, не скачалось: " + s.failed, tone: "warn" };
+      if (s.partial) return { text: "Данные неполные, добавлено файлов: " + s.fresh, tone: "warn" };
       return { text: s.fresh ? `Готово, новых файлов: ${s.fresh}` : "Новых пинов нет", tone: "ok" };
     case "cancelled": return { text: "Отменено", tone: "warn" };
     case "removed": return { text: "Убрано из очереди", tone: "warn" };
@@ -89,6 +93,7 @@ function addLinkRow(value = "") {
   let timer = null;
   input.addEventListener("input", () => {
     clearTimeout(timer);
+    inspectRow(row, true);
     timer = setTimeout(() => inspectRow(row), 500);
     row.classList.toggle("filled", !!input.value.trim());
     ensureEmptyRow();
@@ -98,6 +103,7 @@ function addLinkRow(value = "") {
     const many = (e.clipboardData.getData("text") || "").split(/\s+/).filter(Boolean);
     if (many.length < 2) return;
     e.preventDefault();
+    clearTimeout(timer);
     input.value = many[0];
     row.classList.add("filled");
     inspectRow(row);
@@ -133,7 +139,7 @@ function ensureEmptyRow() {
   if (!last || last.querySelector("input").value.trim()) addLinkRow();
 }
 
-async function inspectRow(row) {
+async function inspectRow(row, resetOnly = false) {
   const v = row.querySelector("input").value.trim();
   const seq = ++row.seq;
   const kind = row.querySelector(".lkind");
@@ -147,7 +153,7 @@ async function inspectRow(row) {
   pick.hidden = true;
   pick.textContent = "";
   updateSend();
-  if (!v) return;
+  if (!v || resetOnly) return;
   const info = await chrome.runtime.sendMessage({ type: "inspect", url: v }).catch((e) => ({ error: String(e.message || e) }));
   if (seq !== row.seq) return; // ссылку успели поменять
   if (info.error) {
@@ -194,6 +200,7 @@ async function loadProfile(row, user, seq) {
     cb.dataset.url = b.url;
     cb.dataset.title = b.name;
     cb.addEventListener("change", () => {
+      row.seq++;
       all.checked = boxes.every((x) => x.checked);
       all.indeterminate = !all.checked && boxes.some((x) => x.checked);
       updateSend();
@@ -205,6 +212,7 @@ async function loadProfile(row, user, seq) {
     return cb;
   });
   all.addEventListener("change", () => {
+    row.seq++;
     boxes.forEach((x) => { x.checked = all.checked; });
     all.indeterminate = false;
     updateSend();
@@ -232,19 +240,31 @@ function collectLinks() {
   return [...out].map(([url, v]) => ({ url, ...v }));
 }
 
+let sending = false;
 function updateSend() {
   const n = collectLinks().length;
-  $("sendLinks").disabled = !n;
+  $("sendLinks").disabled = sending || !n;
   $("sendLinks").textContent = n > 1 ? `Скачать (${n})` : "Скачать";
 }
 
 $("sendLinks").addEventListener("click", async () => {
   const items = collectLinks().map((it, i) => ({ ...it, job: it.job || `link:${Date.now()}-${i}` }));
-  if (!items.length) return;
-  linksBox.textContent = "";
-  ensureEmptyRow();
+  if (!items.length || sending) return;
+  const rows = [...linksBox.children].filter((row) => row.info &&
+    (row.info.kind !== "profile" || row.querySelector(".lopt input:checked"))).map((row) => [row, row.seq]);
+  sending = true;
   updateSend();
   const r = await queueLinks(items);
+  sending = false;
+  if (!r.error) {
+    for (const [row, seq] of rows) if (row.seq === seq) row.remove();
+    ensureEmptyRow();
+  }
+  updateSend();
+  if (r.error) {
+    $("linksNote").textContent = r.error;
+    return;
+  }
   $("linksNote").textContent = r.added
     ? `В очередь добавлено: ${r.added}` + (r.skipped ? `, уже были в очереди: ${r.skipped}` : "") + "."
     : "Всё это уже стоит в очереди.";
@@ -274,6 +294,10 @@ async function scanLibrary() {
     let gallery;
     try { gallery = await h.getDirectoryHandle(GALLERY_DIR); } catch { continue; }
     const info = await readJson(gallery, BOARD_INFO);
+    if (info && info.sections && info.sections.length) {
+      for (const s of info.sections) out.push({ ...s, dir: name, gallery, key: boardKeyOf(s.url) });
+      continue;
+    }
     let files = info && info.files, updatedAt = info && info.updatedAt;
     if (!info) {
       try {
@@ -291,7 +315,7 @@ async function scanLibrary() {
       user: (info && info.user) || (m ? m[1] : ""),
       url: info && info.url,
       section: info && info.section,
-      files: files || 0,
+      files: files || 0, failed: info && info.failed,
       updatedAt,
       key: info && info.url ? boardKeyOf(info.url) : null,
     });
@@ -375,8 +399,9 @@ async function renderLibrary(message) {
 function libraryRow(b, state) {
   const row = el("div", "lib-row");
   const main = el("div", "lib-main");
-  main.append(el("b", null, b.title + (b.section ? " (раздел)" : "")));
+  main.append(el("b", null, b.title + (b.section ? " / " + b.section : "")));
   const meta = [b.user, `${b.files} ${plural(b.files, "файл", "файла", "файлов")}`];
+  if (b.failed) meta.push("не скачалось: " + b.failed);
   if (b.updatedAt) meta.push("обновлено " + fmtDate(b.updatedAt));
   main.append(el("small", null, meta.filter(Boolean).join(" · ")));
   const st = el("small", "lib-st");
@@ -415,7 +440,11 @@ function libraryRow(b, state) {
   btn.addEventListener("click", async () => {
     if (!b.url) return askLink(b);
     btn.disabled = true;
-    await queueLinks([{ url: b.url, job: b.key, title: b.title }]);
+    const r = await queueLinks([{ url: b.url, job: b.key, title: b.title }]);
+    if (r.error) {
+      btn.disabled = false;
+      $("libNote").textContent = r.error;
+    }
   });
   return row;
 }
@@ -480,6 +509,10 @@ $("updateAll").addEventListener("click", async () => {
   const items = library.filter((b) => b.url).map((b) => ({ url: b.url, job: b.key, title: b.title }));
   if (!items.length) return;
   const r = await queueLinks(items);
+  if (r.error) {
+    $("libNote").textContent = r.error;
+    return;
+  }
   $("libNote").textContent = (r.added ? `В очередь добавлено досок: ${r.added}` : "Все доски уже стоят в очереди")
     + (r.added && r.skipped ? `, уже были в очереди: ${r.skipped}` : "")
     + ". Их можно двигать и убирать во вкладке «Загрузки».";

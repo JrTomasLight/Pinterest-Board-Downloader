@@ -62,6 +62,15 @@ function safeZipPath(name) {
   return name;
 }
 
+function crc32(data) {
+  let crc = -1;
+  for (const byte of data) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+  }
+  return (crc ^ -1) >>> 0;
+}
+
 async function unzip(buffer) {
   const dv = new DataView(buffer);
   let eocd = -1;
@@ -72,10 +81,12 @@ async function unzip(buffer) {
   const count = dv.getUint16(eocd + 10, true);
   let p = dv.getUint32(eocd + 16, true);
   const files = [];
+  const names = new Set();
   const dec = new TextDecoder();
   for (let i = 0; i < count; i++) {
     if (dv.getUint32(p, true) !== 0x02014b50) throw new Error("Архив повреждён");
     const method = dv.getUint16(p + 10, true);
+    const crc = dv.getUint32(p + 16, true);
     const csize = dv.getUint32(p + 20, true);
     const usize = dv.getUint32(p + 24, true);
     const nlen = dv.getUint16(p + 28, true);
@@ -86,6 +97,9 @@ async function unzip(buffer) {
     p += 46 + nlen + elen + clen;
     if (name.endsWith("/")) continue; // папка
     safeZipPath(name);
+    if (names.has(name.toLowerCase())) throw new Error("Повтор имени в архиве: " + name);
+    names.add(name.toLowerCase());
+    if (dv.getUint32(local, true) !== 0x04034b50) throw new Error("Архив повреждён");
     const start = local + 30 + dv.getUint16(local + 26, true) + dv.getUint16(local + 28, true);
     const raw = new Uint8Array(buffer, start, csize);
     let data;
@@ -94,7 +108,7 @@ async function unzip(buffer) {
       const stream = new Blob([raw]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
       data = new Uint8Array(await new Response(stream).arrayBuffer());
     } else throw new Error(`Неподдерживаемое сжатие в архиве (${method})`);
-    if (data.length !== usize) throw new Error(`Архив повреждён: ${name}`);
+    if (data.length !== usize || crc32(data) !== crc) throw new Error(`Архив повреждён: ${name}`);
     files.push({ name, data });
   }
   return files;
@@ -108,18 +122,30 @@ async function readFileOrNull(dir, path) {
     for (const part of parts.slice(0, -1)) d = await d.getDirectoryHandle(part);
     const f = await (await d.getFileHandle(parts[parts.length - 1])).getFile();
     return new Uint8Array(await f.arrayBuffer());
-  } catch {
+  } catch (e) {
+    if (e.name !== "NotFoundError") throw e;
     return null;
   }
 }
 
-async function writeFileAt(dir, path, data) {
+function equalBytes(a, b) {
+  return a === b || !!(a && b && a.length === b.length && a.every((v, i) => v === b[i]));
+}
+
+async function writeFileAt(dir, path, data, created = () => {}) {
   const parts = path.split("/");
   let d = dir;
   for (const part of parts.slice(0, -1)) d = await d.getDirectoryHandle(part, { create: true });
-  const w = await (await d.getFileHandle(parts[parts.length - 1], { create: true })).createWritable();
-  await w.write(data);
-  await w.close();
+  const h = await d.getFileHandle(parts[parts.length - 1], { create: true });
+  created();
+  const w = await h.createWritable();
+  try {
+    await w.write(data);
+    await w.close();
+  } catch (e) {
+    await w.abort().catch(() => {});
+    throw e;
+  }
 }
 
 async function removeFileAt(dir, path) {
@@ -128,7 +154,9 @@ async function removeFileAt(dir, path) {
     let d = dir;
     for (const part of parts.slice(0, -1)) d = await d.getDirectoryHandle(part);
     await d.removeEntry(parts[parts.length - 1]);
-  } catch { /* файла и не было */ }
+  } catch (e) {
+    if (e.name !== "NotFoundError") throw e;
+  }
 }
 
 // Папка, выбранная пользователем, — точно папка этого расширения?
@@ -152,7 +180,7 @@ async function checkExtensionDir(dir) {
   return null;
 }
 
-// Скачивает архив релиза и заменяет файлы расширения. При любой ошибке возвращает старые файлы.
+// Сначала проверяем весь архив и читаем все старые файлы. Манифест меняем последним.
 async function installUpdate(dir, release, onStep = () => {}) {
   if (!release.zip) throw new Error("К релизу не прикреплён архив расширения.");
   onStep("Скачиваю архив…");
@@ -168,24 +196,72 @@ async function installUpdate(dir, release, onStep = () => {}) {
     throw new Error(`В архиве версия ${m.version}, а ожидалась ${release.version}.`);
   }
 
-  onStep("Сохраняю старые файлы на случай отката…");
-  const backup = [];
-  for (const f of files) backup.push({ name: f.name, data: await readFileOrNull(dir, f.name) });
+  for (const name of ["background.js", "common.js", "downloader.html", "downloader.js", "content.js",
+    "library.js", "settings.js", "pinbutton.js", "popup.html", "popup.js", "update.js"]) {
+    if (!files.some((f) => f.name === name && f.data.length)) throw new Error("В архиве отсутствует файл " + name);
+  }
+  const problem = await checkExtensionDir(dir);
+  if (problem) throw new Error(problem.ahead ? "В папке уже другая версия. Проверьте обновления." : problem);
 
-  onStep("Заменяю файлы…");
-  // manifest.json — последним: пока он старый, браузер считает установленной старую версию
+  onStep("Сохраняю старые файлы на случай отката…");
   const ordered = [...files.filter((f) => f !== manifest), manifest];
+  for (const f of ordered) f.old = await readFileOrNull(dir, f.name);
+  const pending = ordered.filter((f) => !equalBytes(f.old, f.data));
+  if (!pending.length) return m.version;
+
+  // До первой замены сохраняем и проверяем все прежние файлы, включая локальные правки.
+  let backup = null;
+  const changed = [];
   try {
-    for (const f of ordered) await writeFileAt(dir, f.name, f.data);
-  } catch (e) {
-    onStep("Ошибка — возвращаю старые файлы…");
-    for (const b of backup) {
-      try {
-        if (b.data) await writeFileAt(dir, b.name, b.data);
-        else await removeFileAt(dir, b.name);
-      } catch { /* делаем что можем */ }
+    for (const f of pending) {
+      if (!f.old) continue;
+      if (!backup) {
+        const name = "Копия " + currentVersion() + " (" + crypto.randomUUID() + ")";
+        backup = await dir.getDirectoryHandle(name, { create: true });
+      }
+      if (await readFileOrNull(backup, f.name)) throw new Error("Имя резервной копии занято: " + f.name);
+      await writeFileAt(backup, f.name, f.old);
+      if (!equalBytes(await readFileOrNull(backup, f.name), f.old)) {
+        throw new Error("Не удалось проверить резервную копию: " + f.name);
+      }
     }
-    throw new Error("Не удалось записать файлы расширения, всё возвращено как было: " + (e.message || e));
+
+    onStep("Заменяю файлы…");
+    for (const f of pending) {
+      if (!equalBytes(f.old, await readFileOrNull(dir, f.name))) throw new Error("Файл изменился: " + f.name);
+      await writeFileAt(dir, f.name, f.data, () => {
+        if (!f.old) changed.push(f); // даже при ошибке открытия потока мог появиться пустой файл
+      });
+      if (f.old) changed.push(f);
+    }
+  } catch (e) {
+    if (changed.length) onStep("Ошибка — возвращаю старые файлы…");
+    const failed = [];
+    for (const f of changed.reverse()) {
+      try {
+        const now = await readFileOrNull(dir, f.name);
+        if (equalBytes(now, f.old)) continue;
+        if (!equalBytes(now, f.data) && (f.old || now.length)) throw new Error("Файл изменился");
+        if (f.old) await writeFileAt(dir, f.name, f.old);
+        else await removeFileAt(dir, f.name);
+        if (!equalBytes(await readFileOrNull(dir, f.name), f.old)) failed.push(f.name);
+      } catch {
+        failed.push(f.name);
+      }
+    }
+    const note = failed.length ? "Не удалось восстановить: " + failed.join(", ") + ". Обновите вручную."
+      : "Прежние файлы сохранены.";
+    const location = backup ? " Копии в папке «" + backup.name + "»." : "";
+    const error = new Error("Ошибка записи: " + (e.message || e) + ". " + note + location);
+    error.name = e.name;
+    throw error;
+  }
+  if (backup) {
+    try {
+      await dir.removeEntry(backup.name, { recursive: true });
+    } catch (e) {
+      console.warn("Обновление установлено, но не удалось удалить папку «" + backup.name + "».", e);
+    }
   }
   return m.version;
 }

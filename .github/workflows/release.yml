@@ -32,7 +32,10 @@ jobs:
         run: |
           ZIP="pinterest-board-downloader-$VER.zip"
           (cd extension && zip -r -X "../$ZIP" .)
-          zip -X "$ZIP" README.md
+          sed -e "s|](../../releases/latest)|](https://github.com/$GITHUB_REPOSITORY/releases/latest)|g" \
+              -e "s|](docs/screenshots/|](https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/docs/screenshots/|g" \
+              README.md > "$RUNNER_TEMP/README.md"
+          zip -j -X "$ZIP" "$RUNNER_TEMP/README.md"
           unzip -l "$ZIP"
           echo "ZIP=$ZIP" >> "$GITHUB_ENV"
 

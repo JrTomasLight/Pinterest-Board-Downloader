@@ -17,12 +17,13 @@ function paintSettings(s) {
 // и второе затрёт первое
 let saving = Promise.resolve();
 function saveSetting(name, value) {
-  saving = saving.then(async () => {
+  saving = saving.then(() => navigator.locks.request("pinboard-settings", async () => {
+    if (!name) return chrome.storage.local.remove("settings");
     const { settings: saved = {} } = await chrome.storage.local.get("settings");
     const next = { ...saved, [name]: value };
     if (value === PBD.DEFAULTS[name]) delete next[name];
     await chrome.storage.local.set({ settings: next });
-  }).catch(() => {});
+  })).catch((e) => alert("Не удалось сохранить настройки: " + e.message));
   return saving;
 }
 
@@ -46,12 +47,13 @@ for (const el of setFields) {
 }
 
 $("setReset").addEventListener("click", async () => {
+  await saving;
   const s = await PBD.getSettings();
   const renumber = s.order !== PBD.DEFAULTS.order
     ? "\n\nПорядок номеров тоже вернётся к «От старых к новым»: все уже скачанные доски перенумеруются при следующем скачивании или обновлении."
     : "";
   if (!confirm("Вернуть все настройки к значениям по умолчанию?" + renumber)) return;
-  await chrome.storage.local.remove("settings");
+  await saveSetting();
 });
 
 PBD.getSettings().then(paintSettings);

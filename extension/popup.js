@@ -14,8 +14,15 @@ function pageKind(url) {
   return PBD.isBoardPath(p) ? "board" : null;
 }
 
+let statusTimer;
 function render(status) {
+  clearTimeout(statusTimer);
   status = status || {};
+  if (status.text && !status.done && !status.error) {
+    const left = (status.at || 0) + 4 * 60 * 1000 - Date.now();
+    if (left <= 0) status = { error: "Pinterest долго не отвечает. Попробуйте ещё раз." };
+    else statusTimer = setTimeout(() => render(status), left);
+  }
   const busy = !!status.text && !status.done && !status.error;
   $("collecting").textContent = status.text || "";
   $("error").textContent = status.error || "";
@@ -43,7 +50,7 @@ chrome.storage.onChanged.addListener((ch, area) => {
 });
 
 function start(url) {
-  render({ text: "Ищу пины…" });
+  render({ text: "Ищу пины…", at: Date.now() });
   chrome.runtime.sendMessage({ type: "download", url, tabId: tab && tab.id });
 }
 

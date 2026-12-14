@@ -8,7 +8,17 @@
 
   const { safeName, isBoardPath, pathParts } = PBD;
 
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  function sleep(ms, signal) {
+    return new Promise((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, ms);
+      signal?.addEventListener("abort", finish, { once: true });
+    });
+  }
   const REQUEST_TIMEOUT = 30000;
   const DETAILS_PARALLEL = 4;
 
@@ -18,7 +28,7 @@
   }
 
   let cachedVersion = null;
-  async function appVersion() {
+  async function appVersion(signal) {
     if (cachedVersion !== null) return cachedVersion;
     try {
       cachedVersion = JSON.parse(document.getElementById("__PWS_DATA__").textContent).appVersion || "";
@@ -28,7 +38,7 @@
     if (!cachedVersion) {
       // страница без встроенных данных — берём версию с главной
       try {
-        const html = await (await fetch(location.origin + "/", { credentials: "include" })).text();
+        const html = await (await fetch(location.origin + "/", { credentials: "include", signal })).text();
         cachedVersion = (html.match(/"appVersion":"(\w+)"/) || [])[1] || "";
       } catch { /* без версии */ }
     }
@@ -37,7 +47,9 @@
 
   // onRetry(попытка, причина) — сообщить, что Pinterest ответил ошибкой и запрос повторяется:
   // так видно, что сбор не завис, а ждёт сайт
-  async function resource(name, options, sourceUrl, onRetry) {
+  async function resource(name, options, sourceUrl, retry) {
+    const { onRetry, signal } = retry || {};
+    signal?.throwIfAborted();
     const params = new URLSearchParams({
       source_url: sourceUrl,
       data: JSON.stringify({ options, context: {} }),
@@ -50,11 +62,12 @@
       "X-Pinterest-PWS-Handler": sourceUrl.startsWith("/pin/") ? "www/pin/[id].js"
         : /^\/[^/]+\/$/.test(sourceUrl) ? "www/[username].js" : "www/[username]/[slug].js",
     };
-    const v = await appVersion();
+    const v = await appVersion(signal);
     if (v) headers["X-APP-VERSION"] = v;
 
     let lastErr, status = 0;
     for (let attempt = 0; attempt < 4; attempt++) {
+      signal?.throwIfAborted();
       if (attempt && onRetry) onRetry(attempt + 1, lastErr && lastErr.message);
       // без тайм-аута один зависший ответ Pinterest навсегда останавливает сбор пинов
       const ctrl = new AbortController();
@@ -63,20 +76,21 @@
         const r = await fetch(`${location.origin}/resource/${name}/get/?${params}`, {
           headers,
           credentials: "include",
-          signal: ctrl.signal,
+          signal: signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal,
         });
         if (r.ok) return (await r.json()).resource_response;
         status = r.status;
         lastErr = new Error(r.status === 429 ? "Pinterest просит подождать (слишком много запросов)" : `${name}: HTTP ${r.status}`);
         if (r.status === 403 || r.status === 404) throw lastErr;
       } catch (e) {
+        signal?.throwIfAborted();
         lastErr = ctrl.signal.aborted ? new Error("Pinterest не ответил за 30 секунд") : e;
         if (/HTTP 40[34]/.test(String(e.message))) throw e;
       } finally {
         clearTimeout(timer);
       }
       // «слишком много запросов» — ждём заметно дольше, иначе Pinterest откажет снова
-      await sleep((status === 429 ? 10000 : 1500) * (attempt + 1));
+      await sleep((status === 429 ? 10000 : 1500) * (attempt + 1), signal);
     }
     throw lastErr;
   }
@@ -166,8 +180,10 @@
   }
 
   // текст для повтора запроса: «Доска: Pinterest не ответил за 30 секунд — пробую ещё раз (2 из 4)…»
-  const retryNote = (label, progress) => (n, why) =>
-    progress(`${label}: ${why || "Pinterest не ответил"} — пробую ещё раз (${n} из 4)…`);
+  const retryNote = (label, progress) => ({
+    signal: progress.signal,
+    onRetry: (n, why) => progress(`${label}: ${why || "Pinterest не ответил"} — пробую ещё раз (${n} из 4)…`),
+  });
 
   async function collectPins(iter, src, label, progress) {
     const pins = [];
@@ -190,8 +206,13 @@
         try {
           const full = (await resource("PinResource", { id: pins[i].id, field_set_key: "detailed" }, src,
             retryNote(label, progress))).data;
-          if (full) pins[i] = full;
-        } catch { /* оставляем как есть */ }
+          if (!full || !full.id || !pinMedia(full).length ||
+            (pins[i].story_pin_data_id && !full.story_pin_data?.pages?.length)) throw new Error("Нет данных пина");
+          pins[i] = full;
+        } catch {
+          progress.signal?.throwIfAborted();
+          pins[i]._incomplete = true;
+        }
         done++;
         if (done % 5 === 0 || done === todo.length) {
           progress(`${label}: найдено пинов ${pins.length}, уточняю видео и story-пины: ${done} из ${todo.length}`);
@@ -214,6 +235,7 @@
         return {
           n: i + 1,
           id: String(pin.id),
+          incomplete: !!pin._incomplete,
           title: pin.title || pin.grid_title || "",
           link: `https://www.pinterest.com/pin/${pin.id}/`,
           media: media.map((m, k) => ({
@@ -291,7 +313,7 @@
     if (b.section) root.skip = true;
     folders.unshift(root);
 
-    const expected = b.section ? null : board.pin_count;
+    const expected = b.section ? sections[0].pin_count : board.pin_count;
     const gated = expected && found < expected * 0.8 && found <= 30;
     const url = `https://www.pinterest.com${src}` + (b.section ? `${encodeURIComponent(b.section)}/` : "");
     return {
@@ -375,12 +397,23 @@
       }
       if (msg.cmd !== "collect") return;
       reply({ ok: true });
-      const job = msg.job; // по нему кнопка «Скачать доску» узнаёт, что происходит с её доской
-      const progress = (text) => chrome.runtime.sendMessage({ type: "progress", text, job });
-      const work = msg.pins ? collectSinglePins(msg.pins, progress) : collectBoard(msg.board || location.href, progress);
-      work
-        .then((data) => chrome.runtime.sendMessage({ type: "collected", data, job }))
-        .catch((e) => chrome.runtime.sendMessage({ type: "error", text: String(e.message || e), job }));
+      const { job, key, epoch } = msg;
+      const ctrl = new AbortController();
+      const changed = (ch, area) => {
+        if (area === "local" && ch.collectEpoch && ch.collectEpoch.newValue !== epoch) ctrl.abort();
+      };
+      chrome.storage.onChanged.addListener(changed);
+      const send = (type, fields) => chrome.runtime.sendMessage({ type, job, key, epoch, ...fields });
+      const progress = (text) => {
+        if (!ctrl.signal.aborted) send("progress", { text });
+      };
+      progress.signal = ctrl.signal;
+      chrome.storage.local.get("collectEpoch").then(({ collectEpoch }) => {
+        if (epoch !== collectEpoch) ctrl.abort();
+        ctrl.signal.throwIfAborted();
+        return msg.pins ? collectSinglePins(msg.pins, progress) : collectBoard(msg.board || location.href, progress);
+      }).then((data) => send("collected", { data }), (e) => send("error", { text: String(e.message || e) }))
+        .finally(() => chrome.storage.onChanged.removeListener(changed));
     });
   }
 })();
