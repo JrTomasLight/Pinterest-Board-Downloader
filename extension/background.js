@@ -1,17 +1,20 @@
 // Разбирает ссылку (доска или пин), находит вкладку Pinterest, собирает в ней пины
 // и передаёт результат странице загрузки. Заодно следит за новыми версиями на GitHub.
 
-importScripts("common.js", "update.js");
+importScripts("common.js", "locales/ru/messages.js", "locales/en/messages.js", "locales/es/messages.js", "locales/pt/messages.js", "locales/de/messages.js", "locales/fr/messages.js", "locales/uk/messages.js", "locales/be/messages.js", "locales/ja/messages.js", "locales/it/messages.js", "locales/tr/messages.js", "locales/pl/messages.js", "locales/zh-TW/messages.js", "locales/ko/messages.js", "locales/id/messages.js", "locales/ar/messages.js", "i18n.js", "update.js");
+
+const { t } = PBD.i18n;
 
 const PAGE = chrome.runtime.getURL("downloader.html");
 
 // ------------------------------------------------------------ обновления
 async function refreshBadge(update) {
+  await PBD.i18n.ready;
   const on = !!(update && update.version && compareVersions(update.version, currentVersion()) > 0);
   await chrome.action.setBadgeText({ text: on ? "↑" : "" });
   if (on) await chrome.action.setBadgeBackgroundColor({ color: "#1a7f37" });
   await chrome.action.setTitle({
-    title: on ? `Доступна версия ${update.version} — откройте, чтобы обновить` : "Скачать доску Pinterest",
+    title: on ? t("action.update", update) : t("action.title"),
   });
 }
 
@@ -23,7 +26,7 @@ async function updateCheck(force) {
 
 // фоновый скрипт просыпается часто — создаём напоминание один раз, а не при каждом пробуждении
 chrome.alarms.get("update-check").then((a) => {
-  if (!a) chrome.alarms.create("update-check", { periodInMinutes: 12 * 60, delayInMinutes: 1 });
+  if (!a) chrome.alarms.create("update-check", { periodInMinutes: CHECK_EVERY_MS / 60000, delayInMinutes: 1 });
 });
 chrome.alarms.onAlarm.addListener((a) => {
   if (a.name === "update-check") updateCheck(false); // не чаще раза в 12 часов
@@ -36,9 +39,9 @@ async function resetJobs() {
   const queued = new Set((all.pending || []).map((p) => p.job).filter(Boolean));
   const remove = [], set = {};
   for (const [k, v] of Object.entries(all)) {
-    if (!k.startsWith("job:")) continue;
-    if (!queued.has(k.slice(4))) remove.push(k);
-    else if (!v || v.phase !== "queued") set[k] = { phase: "queued", at: Date.now() };
+    if (!k.startsWith(PBD.JOB_PREFIX)) continue;
+    if (!queued.has(k.slice(PBD.JOB_PREFIX.length))) remove.push(k);
+    else if (!v || v.phase !== PHASE.QUEUED) set[k] = { phase: PHASE.QUEUED, at: Date.now() };
   }
   if (remove.length) await chrome.storage.local.remove(remove);
   if (Object.keys(set).length) await chrome.storage.local.set(set);
@@ -46,6 +49,7 @@ async function resetJobs() {
 }
 
 chrome.runtime.onStartup.addListener(() => {
+  translateActions();
   updateCheck(false);
   resetJobs();
 });
@@ -57,7 +61,7 @@ chrome.storage.local.get("reopenDownloader").then(async ({ reopenDownloader }) =
   await resetJobs();
   await openDownloader();
 });
-const { isPinterestHost, isBoardPath, isProfilePath, boardKey } = PBD;
+const { isPinterestHost, isBoardPath, isProfilePath, boardKey, setJob, PHASE } = PBD;
 const PINTEREST_TABS = chrome.runtime.getManifest().host_permissions.filter((p) => p.includes("pinterest."));
 const PIN_LINKS = PINTEREST_TABS.map((p) => p.replace(/\/\*$/, "/pin/*"));
 
@@ -70,19 +74,19 @@ async function resolveShort(url) {
 
 async function classify(raw) {
   let s = String(raw || "").trim();
-  if (!s) throw new Error("Вставьте ссылку на пин или доску.");
+  if (!s) throw PBD.failure("error.emptyLink");
   if (/^\d{5,}$/.test(s)) return { pins: [s] }; // просто id пина
   if (!/^https?:\/\//i.test(s)) s = "https://" + s;
   let u;
   try {
     u = new URL(s);
   } catch {
-    throw new Error("Это не похоже на ссылку.");
+    throw PBD.failure("error.invalid");
   }
   if (u.hostname === "pin.it") {
     u = new URL(await resolveShort(u.href));
   }
-  if (!isPinterestHost(u.hostname)) throw new Error("Это не ссылка на Pinterest.");
+  if (!isPinterestHost(u.hostname)) throw PBD.failure("error.pinterest");
   const parts = u.pathname.split("/").filter(Boolean).map(decodeURIComponent);
   if (parts[0] === "pin" && parts[1]) {
     // /pin/123/ или /pin/название--123/
@@ -91,7 +95,7 @@ async function classify(raw) {
   }
   if (isBoardPath(parts)) return { board: u.href };
   if (isProfilePath(parts)) return { profile: parts[0] }; // /<автор>/, /<автор>/_saved/ …
-  throw new Error("Это не ссылка на пин или доску. Откройте пин или доску и скопируйте адрес из адресной строки.");
+  throw PBD.failure("error.link");
 }
 
 // ------------------------------------------------------------ вкладка Pinterest
@@ -156,7 +160,7 @@ async function startCollect(target, preferTabId, job, key, epoch) {
       releaseTab(tabId);
       return;
     }
-    await setStatus({ text: "Ищу пины…", tabId, key });
+    await setStatus({ phase: PHASE.COLLECT, stage: "start", tabId, key });
     await chrome.tabs.sendMessage(tabId, { cmd: "collect", ...target, job, key, epoch });
   } catch (e) {
     releaseTab(tabId);
@@ -171,27 +175,21 @@ async function listBoards(user) {
   try {
     await inject(tabId);
     const r = await chrome.tabs.sendMessage(tabId, { cmd: "boards", user });
-    if (!r) throw new Error("Вкладка Pinterest не ответила. Обновите её (F5) и попробуйте ещё раз.");
+    if (!r) throw PBD.failure("error.tab");
     return r;
   } finally {
     releaseTab(tabId);
   }
 }
 
-// ------------------------------------------------------------ состояние досок для кнопки на странице
-async function setJob(job, state) {
-  if (job) await chrome.storage.local.set({ ["job:" + job]: { ...state, at: Date.now() } });
-}
-
 // Пины этой доски уже собираются (сбор сообщал о себе недавно) — второй сбор не запускаем:
 // иначе два сбора наперебой пишут свой счётчик, а доска встаёт в очередь дважды.
 // Так бывает, если обновить вкладку загрузок посреди сбора или нажать кнопку на доске ещё раз.
-const COLLECT_FRESH_MS = 4 * 60 * 1000;
 async function alreadyCollecting(job, key, epoch) {
   if (!job) return false;
-  const s = (await chrome.storage.local.get("job:" + job))["job:" + job];
-  return !!(s && s.phase === "collect" && s.epoch === epoch && (!key || !s.key || s.key === key)
-    && Date.now() - (s.at || 0) < COLLECT_FRESH_MS);
+  const s = await PBD.getJob(job);
+  return !!(s && s.phase === PHASE.COLLECT && s.epoch === epoch && (!key || !s.key || s.key === key)
+    && Date.now() - (s.at || 0) < PBD.COLLECT_TIMEOUT_MS);
 }
 
 // «Убрать всё» меняет метку для всех последующих сборов, в том числе
@@ -202,11 +200,11 @@ async function currentCollection(epoch) {
 
 async function download(url, tabId, job, quiet = false, key) {
   const { collectEpoch: epoch } = await chrome.storage.local.get("collectEpoch");
-  await setStatus({ text: "Ищу пины…", key });
+  await setStatus({ phase: PHASE.COLLECT, stage: "start", key });
   try {
     const target = await classify(url);
     if (target.profile) {
-      throw new Error("Это ссылка на профиль. Выбрать его доски можно во вкладке загрузок — вставьте ссылку туда.");
+      throw PBD.failure("error.profile");
     }
     if (target.board) job = boardKey(target.board); // по нему кнопка на странице доски видит, что происходит
     if (!(await currentCollection(epoch)) || await alreadyCollecting(job, key, epoch)) return job;
@@ -218,15 +216,15 @@ async function download(url, tabId, job, quiet = false, key) {
     }
     const ready = await inQueueOrder(async () => {
       if (!(await currentCollection(epoch)) || (key && !(await waitingFor(key)))) return false;
-      await setJob(job, { phase: "collect", text: "Ищу пины…", key, epoch });
+      await setJob(job, { phase: PHASE.COLLECT, stage: "start", key, epoch });
       return true;
     });
     if (!ready) return job;
     await startCollect(target, tabId, job, key, epoch);
   } catch (e) {
     if (!(await currentCollection(epoch)) || (key && !(await waitingFor(key)))) return job;
-    await setStatus({ error: e.message || String(e) });
-    await setJob(job, { phase: "error", text: e.message || String(e) });
+    await setStatus({ error: PBD.errorState(e) });
+    await setJob(job, { phase: PHASE.ERROR, ...PBD.errorState(e) });
   }
   return job;
 }
@@ -327,7 +325,7 @@ async function setStatus(status) {
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   const { status } = await chrome.storage.local.get("status");
-  if (status?.tabId === tabId) await setStatus({ error: "Вкладка Pinterest закрыта." });
+  if (status?.tabId === tabId) await setStatus({ error: PBD.message("error.closed") });
 });
 
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
@@ -346,14 +344,14 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
         reply(t.profile ? { kind: "profile", user: t.profile } : t.board ? { kind: "board", url: t.board, job: boardKey(t.board) }
           : { kind: "pin", id: t.pins[0] });
       } catch (e) {
-        reply({ error: e.message || String(e) });
+        reply({ error: PBD.errorState(e) });
       }
       return;
     } else if (msg.type === "listBoards") {
       try {
         reply(await listBoards(msg.user));
       } catch (e) {
-        reply({ error: e.message || String(e) });
+        reply({ error: PBD.errorState(e) });
       }
       return;
     } else if (msg.type === "stopCollecting") {
@@ -362,29 +360,32 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       await inQueueOrder(async () => {
         const all = await chrome.storage.local.get(null);
         const at = Date.now();
-        const changes = { collectEpoch: crypto.randomUUID(), pending: [], status: { done: true, at } };
+        const changes = { collectEpoch: crypto.randomUUID(), status: { done: true, at } };
+        if (all.pending?.length) changes.pending = [];
         for (const p of all.pending || []) {
-          if (p.job) changes["job:" + p.job] = { phase: "removed", at };
+          if (p.job) changes[PBD.jobKey(p.job)] = { phase: PHASE.REMOVED, at };
         }
         for (const [k, v] of Object.entries(all)) {
-          if (k.startsWith("job:") && v?.phase === "collect") changes[k] = { phase: "cancelled", at };
+          if (k.startsWith(PBD.JOB_PREFIX) && v?.phase === PHASE.COLLECT) changes[k] = { phase: PHASE.CANCELLED, at };
         }
         await chrome.storage.local.set(changes);
       });
     } else if (msg.type === "progress") {
       await inQueueOrder(async () => {
-        const state = msg.job && (await chrome.storage.local.get("job:" + msg.job))["job:" + msg.job];
-        if (msg.key && (state?.phase !== "collect" || state.key !== msg.key)) return;
+        const state = msg.job && await PBD.getJob(msg.job);
+        if (msg.key && (state?.phase !== PHASE.COLLECT || state.key !== msg.key)) return;
         if (!(await currentCollection(msg.epoch))) return;
-        await setStatus({ text: msg.text, tabId: sender.tab?.id, key: msg.key });
-        await setJob(msg.job, { phase: "collect", text: msg.text, key: msg.key, epoch: msg.epoch });
+        const progress = msg.state || { text: msg.text };
+        await setStatus({ ...progress, phase: PHASE.COLLECT, tabId: sender.tab?.id, key: msg.key });
+        await setJob(msg.job, { ...progress, phase: PHASE.COLLECT, key: msg.key, epoch: msg.epoch });
       });
     } else if (msg.type === "error") {
       releaseTab(sender.tab && sender.tab.id);
       await inQueueOrder(async () => {
         if (!(await currentCollection(msg.epoch)) || (msg.key && !(await waitingFor(msg.key)))) return;
-        await setStatus({ error: msg.text });
-        await setJob(msg.job, { phase: "error", text: msg.text });
+        const error = msg.error || { text: msg.text };
+        await setStatus({ error });
+        await setJob(msg.job, { phase: PHASE.ERROR, ...error });
       });
     } else if (msg.type === "queueLinks") {
       // доски и пины из вкладки загрузок сразу встают в очередь, а пины у них соберутся в свой черёд
@@ -396,8 +397,8 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
           if (it.job) have.add(it.job);
           added.push({ key: crypto.randomUUID(), link: it.url, job: it.job || null, title: it.title || it.url });
         }
-        for (const p of added) if (p.job) changes["job:" + p.job] = { phase: "queued", at: Date.now() };
-        return [...pending, ...added];
+        for (const p of added) if (p.job) changes[PBD.jobKey(p.job)] = { phase: PHASE.QUEUED, at: Date.now() };
+        return added.length ? [...pending, ...added] : false;
       });
       reply({ added: added.length, skipped: (msg.items || []).length - added.length });
       return;
@@ -417,8 +418,8 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
         if (msg.key && !slot) return false;
         accepted = true;
         const at = Date.now();
-        if (msg.job) changes["job:" + msg.job] = { phase: "queued", found: msg.data.found, gated: !!msg.data.gated, at };
-        changes.status = { text: `${msg.data.title}: загрузка идёт во вкладке загрузок.`, done: true, at };
+        if (msg.job) changes[PBD.jobKey(msg.job)] = { phase: PHASE.QUEUED, found: msg.data.found, gated: !!msg.data.gated, at };
+        changes.status = { ...PBD.message("collect.ready", { title: msg.data.title }), done: true, at };
         if (slot) {
           slot.data = msg.data;
           delete slot.link;
@@ -439,13 +440,15 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       await editPending((pending) => {
         const pos = new Map(msg.keys.map((k, i) => [k, i]));
         const listed = pending.filter((p) => pos.has(p.key)).sort((a, b) => pos.get(a.key) - pos.get(b.key));
-        return [...listed, ...pending.filter((p) => !pos.has(p.key))];
+        const next = [...listed, ...pending.filter((p) => !pos.has(p.key))];
+        return next.some((p, i) => p !== pending[i]) ? next : false;
       });
     } else if (msg.type === "taken") {
       await editPending(async (pending) => {
         const gone = pending.find((p) => p.key === msg.key);
+        if (!gone) return false;
         // убрали доску, у которой пины ещё не собраны: если сбор уже идёт, его итог не нужен
-        if (gone && !gone.data && gone.job && msg.dropped) await setDropped(gone.job, true);
+        if (!gone.data && gone.job && msg.dropped) await setDropped(gone.job, true);
         return pending.filter((p) => p.key !== msg.key);
       });
     } else if (msg.type === "open") {
@@ -456,10 +459,10 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       return;
     } else if (msg.type === "installing") {
       // страница загрузок сейчас перезапустит расширение — запомним, чтобы потом сказать «Обновлено»
-      await chrome.storage.local.set({ justUpdated: { from: currentVersion(), to: msg.version } });
+      await chrome.storage.local.set({ justUpdated: { to: msg.version } });
     }
     reply({ ok: true });
-  })().catch((e) => reply({ error: String(e.message || e) }));
+  })().catch((e) => reply({ error: PBD.errorState(e) }));
   return true;
 });
 
@@ -474,17 +477,32 @@ chrome.runtime.onInstalled.addListener(async (details) => {
   updateCheck(true);
 });
 
-chrome.runtime.onInstalled.addListener(() => {
+// Меню переживает остановку фонового скрипта. В том числе обновляем его,
+// если изменение настроек разбудило этот скрипт.
+async function translateActions() {
+  await PBD.i18n.ready;
+  const { update } = await chrome.storage.local.get("update");
+  await refreshBadge(update);
+  for (const [id, key] of [["pin-link", "action.pin"], ["pin-page", "action.page"]]) {
+    chrome.contextMenus.update(id, { title: t(key) }, () => void chrome.runtime.lastError);
+  }
+}
+chrome.storage.onChanged.addListener((ch, area) => {
+  if (area === "local" && ch.settings && ch.settings.oldValue?.language !== ch.settings.newValue?.language) translateActions();
+});
+
+chrome.runtime.onInstalled.addListener(async () => {
+  await PBD.i18n.ready;
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
       id: "pin-link",
-      title: "Скачать этот пин",
+      title: t("action.pin"),
       contexts: ["link"],
       targetUrlPatterns: PIN_LINKS,
     });
     chrome.contextMenus.create({
       id: "pin-page",
-      title: "Скачать пин с этой страницы",
+      title: t("action.page"),
       contexts: ["page", "image", "video"],
       documentUrlPatterns: PIN_LINKS,
     });

@@ -34,7 +34,7 @@
   <use href="#dir" x="108" y="636" width="30" height="25"/><text class="row" x="148" y="656" fill="#6b7280">автор - Другая доска</text>
   <use href="#dir" x="108" y="678" width="30" height="25"/><text class="row" x="148" y="698">Отдельные пины</text>
 
-  <path class="ln" d="M300 263 H 540"/><path class="ln" d="M266 369 H 540"/><path class="ln" d="M370 475 H 540"/><path class="ln" d="M400 581 H 540"/><path class="ln" d="M330 691 H 540"/>
+  <path class="ln" d="M300 263 H 540"/><path class="ln" d="M266 369 H 540"/><path class="ln" d="M418 475 H 540"/><path class="ln" d="M400 581 H 540"/><path class="ln" d="M330 691 H 540"/>
 
   <rect class="cb" x="540" y="222" width="684" height="84" rx="14"/><use href="#grid" x="556" y="234" width="60" height="60"/>
   <text class="ch" x="634" y="258">Посмотреть доску, как на сайте</text><text class="ct" x="634" y="284">Откройте здесь gallery.html: поиск, сортировка, без интернета.</text>

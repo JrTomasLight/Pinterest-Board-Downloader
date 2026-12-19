@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Pinterest Board Downloader",
-  "version": "1.7.1",
+  "version": "1.8.0",
   "description": "Скачивает доски и отдельные пины Pinterest — картинки и видео — в порядке доски.",
   "permissions": [
     "storage",
@@ -80,6 +80,23 @@
       ],
       "js": [
         "common.js",
+        "locales/ru/messages.js",
+        "locales/en/messages.js",
+        "locales/es/messages.js",
+        "locales/pt/messages.js",
+        "locales/de/messages.js",
+        "locales/fr/messages.js",
+        "locales/uk/messages.js",
+        "locales/be/messages.js",
+        "locales/ja/messages.js",
+        "locales/it/messages.js",
+        "locales/tr/messages.js",
+        "locales/pl/messages.js",
+        "locales/zh-TW/messages.js",
+        "locales/ko/messages.js",
+        "locales/id/messages.js",
+        "locales/ar/messages.js",
+        "i18n.js",
         "pinbutton.js"
       ],
       "run_at": "document_idle"

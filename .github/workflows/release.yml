@@ -28,6 +28,13 @@ jobs:
           fi
           echo "VER=$VER" >> "$GITHUB_ENV"
 
+      - name: Проверить синтаксис и пути файлов расширения
+        run: |
+          find extension -type f -name '*.js' -print0 | while IFS= read -r -d '' script; do
+            node --check "$script" || exit 1
+          done
+          node .github/check-extension.cjs
+
       - name: Собрать архив
         run: |
           ZIP="pinterest-board-downloader-$VER.zip"
@@ -36,7 +43,11 @@ jobs:
               -e "s|](docs/screenshots/|](https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/docs/screenshots/|g" \
               README.md > "$RUNNER_TEMP/README.md"
           zip -j -X "$ZIP" "$RUNNER_TEMP/README.md"
-          unzip -l "$ZIP"
+          unzip -t "$ZIP"
+          if ! unzip -Z1 "$ZIP" | grep -Fx 'manifest.json'; then
+            echo "::error::В корне архива нет manifest.json"
+            exit 1
+          fi
           echo "ZIP=$ZIP" >> "$GITHUB_ENV"
 
       - name: Взять описание релиза из CHANGELOG.md

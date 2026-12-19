@@ -13,19 +13,7 @@ function paintSettings(s) {
   }
 }
 
-// сохранения идут строго по одному: иначе два быстрых переключения прочитают одно и то же
-// и второе затрёт первое
-let saving = Promise.resolve();
-function saveSetting(name, value) {
-  saving = saving.then(() => navigator.locks.request("pinboard-settings", async () => {
-    if (!name) return chrome.storage.local.remove("settings");
-    const { settings: saved = {} } = await chrome.storage.local.get("settings");
-    const next = { ...saved, [name]: value };
-    if (value === PBD.DEFAULTS[name]) delete next[name];
-    await chrome.storage.local.set({ settings: next });
-  })).catch((e) => alert("Не удалось сохранить настройки: " + e.message));
-  return saving;
-}
+const saveSetting = (...args) => PBD.saveSetting(...args).catch((e) => alert(t("settings.failed", { error: e.message })));
 
 for (const el of setFields) {
   el.addEventListener("change", () => {
@@ -33,7 +21,7 @@ for (const el of setFields) {
     // data-warn-when — спрашивать только при переходе на это значение
     const now = el.type === "checkbox" ? String(el.checked) : el.value;
     const warn = el.dataset.warn && (!el.dataset.warnWhen || el.dataset.warnWhen === now);
-    if (warn && !confirm(el.dataset.warn)) {
+    if (warn && !confirm(t(el.dataset.warn))) {
       if (el.type === "checkbox") el.checked = el.dataset.prev === "true";
       else el.value = el.dataset.prev;
       return;
@@ -47,12 +35,12 @@ for (const el of setFields) {
 }
 
 $("setReset").addEventListener("click", async () => {
-  await saving;
+  await navigator.locks.request("pinboard-settings", () => {});
   const s = await PBD.getSettings();
   const renumber = s.order !== PBD.DEFAULTS.order
-    ? "\n\nПорядок номеров тоже вернётся к «От старых к новым»: все уже скачанные доски перенумеруются при следующем скачивании или обновлении."
-    : "";
-  if (!confirm("Вернуть все настройки к значениям по умолчанию?" + renumber)) return;
+    ? "\n\n" + t("settings.renumber") : "";
+  if (!confirm(t("settings.confirmReset") + renumber)) return;
+  if (!I18N.confirmLanguage("auto")) return;
   await saveSetting();
 });
 

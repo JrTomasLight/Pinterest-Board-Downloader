@@ -3,16 +3,16 @@
 (() => {
   if (window.__pinboardBtn) return;
   window.__pinboardBtn = true;
+  const { PHASE } = PBD;
+  const { t, text, collect } = PBD.i18n;
 
   const PIN_RE = /\/pin\/([^/?#]+)/;
 
   const btn = document.createElement("button");
   btn.type = "button";
-  btn.title = "Скачать через Pinterest Board Downloader";
-  btn.setAttribute("aria-label", btn.title);
   btn.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">' +
     '<path fill="currentColor" d="M11 3h2v9.6l3.3-3.3 1.4 1.4L12 16.4l-5.7-5.7 1.4-1.4 3.3 3.3V3zM5 19h14v2H5z"/></svg>' +
-    "<span>Скачать</span>";
+    "<span></span>";
   Object.assign(btn.style, {
     position: "fixed", zIndex: "2147483646", display: "none", alignItems: "center", gap: "6px",
     padding: "8px 12px", border: "0", borderRadius: "20px", background: "#e60023", color: "#fff",
@@ -80,8 +80,16 @@
     url = null;
   }
 
-  function setLabel(text, bg) {
-    label.textContent = text;
+  let pinLabel = "download", pinError;
+  function paintPin() {
+    label.textContent = t(pinLabel);
+    btn.title = pinError ? text(pinError) : t("button.pin");
+    btn.setAttribute("aria-label", btn.title);
+  }
+  function setLabel(key, bg, error) {
+    pinLabel = key;
+    pinError = error;
+    paintPin();
     btn.style.background = bg || "#e60023";
   }
 
@@ -93,7 +101,7 @@
         mount();
         card = hit.card;
         url = hit.url;
-        setLabel("Скачать");
+        setLabel("download");
       }
       place();
     } else if (card && !inside(card.getBoundingClientRect(), e.clientX, e.clientY)) {
@@ -110,29 +118,29 @@
     e.stopPropagation();
     if (!url || busy) return;
     busy = true;
-    setLabel("Добавляю…");
+    setLabel("button.add");
     let timer = null;
-    const finish = (text, bg, title) => {
+    const finish = (key, bg, error) => {
       chrome.storage.onChanged.removeListener(watch);
       clearTimeout(timer);
-      setLabel(text, bg);
-      if (title) btn.title = title;
+      setLabel(key, bg, error);
+
       setTimeout(() => {
         busy = false;
-        btn.title = "Скачать через Pinterest Board Downloader";
+        setLabel("download");
         hide();
       }, 1800);
     };
     // своя метка задачи: по ней видно, что стало именно с этим пином
     const job = `pin:${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const watch = (ch, area) => {
-      const st = area === "local" && ch["job:" + job] && ch["job:" + job].newValue;
+      const st = area === "local" && ch[PBD.jobKey(job)]?.newValue;
       if (!st) return;
-      if (st.phase === "error") finish("Ошибка", "#8a1c1c", st.text);
-      else if (st.phase !== "collect") finish("✓ В очереди", "#1a7f37");
+      if (st.phase === PHASE.ERROR) finish("error", "#8a1c1c", st);
+      else if (st.phase !== PHASE.COLLECT) finish("button.queued", "#1a7f37");
     };
     chrome.storage.onChanged.addListener(watch);
-    timer = setTimeout(() => finish("Скачать"), 30000);
+    timer = setTimeout(() => finish("download"), 30000);
     chrome.runtime.sendMessage({ type: "download", url, job });
   });
 
@@ -184,10 +192,9 @@
   const boardBtn = document.createElement("button");
   boardBtn.type = "button";
   boardBtn.dataset.pinboardDl = "board";
-  boardBtn.title = "Скачать всю доску через Pinterest Board Downloader";
   boardBtn.innerHTML = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">' +
     '<path fill="currentColor" d="M11 3h2v9.6l3.3-3.3 1.4 1.4L12 16.4l-5.7-5.7 1.4-1.4 3.3 3.3V3zM5 19h14v2H5z"/></svg>' +
-    "<span>Скачать доску</span>";
+    "<span></span>";
   const boardLabel = boardBtn.querySelector("span");
 
   const opaque = (c) => c && c !== "transparent" && !/rgba\([^)]*,\s*0(\.0+)?\)$/.test(c);
@@ -243,7 +250,6 @@
   // поиск пинов → очередь → сверка → «12 / 340» с заполнением → итог. Итог виден SHOW_RESULT мс.
   const SHOW_RESULT = 12000;
   const { isActive, boardKey } = PBD;
-  const IDLE_TITLE = "Скачать всю доску через Pinterest Board Downloader";
   const look = { bg: "#e9e9e9", color: "#111" };
   let jobKey = null;   // доска, на странице которой мы сейчас
   let job = null;      // её последнее состояние
@@ -251,44 +257,40 @@
 
   // текст, подсказка, заполнение (0…1 или null) и цвет итога
   function view(s) {
-    if (!s) return { text: "Скачать доску", title: IDLE_TITLE };
-    const more = " Нажмите, чтобы открыть вкладку загрузок.";
-    switch (s.phase) {
-      case "collect": {
-        const title = (s.text || "Ищу пины на доске") + more;
-        const d = /уточняю[^:]*: (\d+) из (\d+)/.exec(s.text || "");
-        if (d) return { text: `Уточняю видео ${d[1]} / ${d[2]}`, fill: +d[1] / +d[2], title };
-        const m = /найдено пинов (\d+)/.exec(s.text || "");
-        return { text: m ? `Найдено пинов: ${m[1]}` : "Ищу пины…", title };
+    const more = t("button.more");
+    switch (s?.phase) {
+      case PHASE.COLLECT: {
+        const title = collect(s) + more;
+        if (s.stage === "details") return { text: t("button.details", s), fill: s.done / s.total, title };
+        return { text: s.text || (s.found != null ? t("button.found", s) : t("collect.start")), title };
       }
-      case "queued":
-        return { text: "В очереди", title: (s.found != null ? `Найдено пинов: ${s.found}. ` : "") +
-          "Доска ждёт своей очереди во вкладке загрузок." +
-          (s.gated ? " Найдены не все пины — похоже, вы не вошли в аккаунт." : "") + more };
-      case "folder":
-        return { text: "Выберите папку", title: "Откройте вкладку загрузок и выберите папку для сохранения." + more, fill: null };
-      case "sync":
-        return { text: "Сверяю…", title: (s.text || "Сверяю с уже скачанным") + more };
-      case "download": {
-        const all = s.total || 0, ok = (s.done || 0) + (s.failed || 0);
-        return { text: `Скачиваю ${s.done} / ${all}`, fill: all ? ok / all : 1,
-          title: `Скачано ${s.done} из ${all}` + (s.failed ? `, ошибок: ${s.failed}` : "") + "." + more };
-      }
-      case "done":
-        if (s.failed) return { text: `Готово, ошибок: ${s.failed}`, tone: "warn",
-          title: `Скачано ${s.done} из ${s.total}. Что не скачалось — во вкладке загрузок.` };
-        if (!s.fresh) return { text: "✓ Новых пинов нет", tone: "ok",
-          title: `Всё уже было в папке (файлов: ${s.total}). Убранные с доски пины перенесены в «_убраны с доски».` };
-        return { text: `✓ Скачано новых: ${s.fresh}`, tone: "ok", title: `Всего файлов доски в папке: ${s.done}.` };
-      case "cancelled":
-        return { text: "Отменено", title: "Загрузку отменили. Уже скачанное осталось в папке." };
-      case "removed":
-        return { text: "Убрано из очереди", title: "Доску убрали из очереди во вкладке загрузок." };
-      case "failed":
-      case "error":
-        return { text: "Ошибка", tone: "bad", title: s.text || "Что-то пошло не так" };
+      case PHASE.QUEUED:
+        return { text: t("queued"), title: (s.found != null ? t("button.found", s) + ". " : "") +
+          t("button.wait") + (s.gated ? t("button.gated") : "") + more };
+      case PHASE.FOLDER:
+        return { text: t("button.folder"), title: t("button.folderHint") + more };
+      case PHASE.SYNC:
+        return { text: t("button.sync"), title: (s.code || s.text ? text(s) : t("sync")) + more };
+      case PHASE.DOWNLOAD:
+        return { text: t("button.download", s), fill: s.total ? (s.done + (s.failed || 0)) / s.total : 1,
+          title: t("button.done", s) + (s.failed ? ", " + t("failedCount", s) : "") + "." + more };
+      case PHASE.DONE:
+        if (s.partial) return { text: t("button.partial"), tone: "warn",
+          title: t("button.partialHint", s) + (s.failed ? t("button.errors", s) : "") + t("button.kept") + more };
+        if (s.failed) return { text: t("button.failed", s), tone: "warn", title: t("button.failedHint", s) };
+        if (!s.fresh) return { text: "✓ " + t("none"), tone: "ok",
+          title: t("button.noneHint", { total: s.total, dir: s.removedDir || t("dir.removed") }) };
+        return { text: t("button.new", s), tone: "ok", title: t("button.newHint", s) };
+      case PHASE.CANCELLED:
+        return { text: t("cancelled"), title: t("button.cancelled") };
+      case PHASE.REMOVED:
+        return { text: t("removed"), title: t("button.removed") };
+      case PHASE.FAILED:
+      case PHASE.ERROR:
+        return { text: t("error"), tone: "bad", title: s.text || s.code ? text(s) : t("button.error") };
+      default:
+        return { text: t("button.board"), title: t("button.boardHint") };
     }
-    return { text: "Скачать доску", title: IDLE_TITLE };
   }
 
   const TONES = { ok: ["#1a7f37", "#fff"], warn: ["#9a6700", "#fff"], bad: ["#b3261e", "#fff"] };
@@ -319,15 +321,15 @@
     jobKey = key;
     job = null;
     if (key) {
-      const got = await chrome.storage.local.get("job:" + key).catch(() => ({}));
-      if (jobKey === key) job = got["job:" + key] || null;
+      const state = await PBD.getJob(key).catch(() => null);
+      if (jobKey === key) job = state || null;
     }
     paint();
   }
 
   chrome.storage.onChanged.addListener((ch, area) => {
-    if (area !== "local" || !jobKey || !ch["job:" + jobKey]) return;
-    job = ch["job:" + jobKey].newValue || null;
+    if (area !== "local" || !jobKey || !ch[PBD.jobKey(jobKey)]) return;
+    job = ch[PBD.jobKey(jobKey)].newValue || null;
     paint();
   });
 
@@ -339,12 +341,16 @@
       chrome.runtime.sendMessage({ type: "open" });
       return;
     }
-    job = { phase: "collect", text: "Ищу пины…", at: Date.now() };
+    job = { phase: PHASE.COLLECT, stage: "start", at: Date.now() };
     paint();
     chrome.runtime.sendMessage({ type: "download", url: location.href, job: jobKey });
   });
 
   // Pinterest перерисовывает страницу без перезагрузки — следим и возвращаем кнопку на место
+  PBD.i18n.onChange(() => { paintPin(); paint(); });
+  paintPin();
+  paint();
+
   let queued = false;
   new MutationObserver(() => {
     if (queued) return;

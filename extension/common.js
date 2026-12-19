@@ -7,13 +7,35 @@ self.PBD = (() => {
   const RESERVED = new Set(["pin", "search", "ideas", "today", "settings", "business", "_", "resource",
     "login", "signup", "explore", "news_hub", "notifications", "messages", "shopping"]);
 
-  // этапы загрузки доски, пока она не закончилась
-  const ACTIVE = new Set(["collect", "queued", "folder", "sync", "download"]);
+  // Через сообщения и хранилище передаём только данные, текст выбирает получатель.
+  const message = (code, params = {}) => ({ code, params });
+  const failure = (code, params) => Object.assign(new Error(code), message(code, params));
+  const errorState = (e) => typeof e?.code === "string" && e.params
+    ? message(e.code, e.params) : { text: e?.message || String(e) };
+  const PARTIAL_SHARE = 0.8; // при меньшей доле найденных пинов ничего не убираем
+  const COLLECT_TIMEOUT_MS = 4 * 60 * 1000;
+  const pinLink = (id) => `https://www.pinterest.com/pin/${id}/`;
+
+  // Состояние задачи общее для фонового скрипта, очереди и кнопок Pinterest.
+  const JOB_PREFIX = "job:";
+  const jobKey = (job) => JOB_PREFIX + job;
+  async function getJob(job) {
+    const key = jobKey(job);
+    return (await chrome.storage.local.get(key))[key];
+  }
+  async function setJob(job, state) {
+    if (job) await chrome.storage.local.set({ [jobKey(job)]: { ...state, at: Date.now() } });
+  }
+  const PHASE = {
+    COLLECT: "collect", QUEUED: "queued", FOLDER: "folder", SYNC: "sync", DOWNLOAD: "download",
+    DONE: "done", CANCELLED: "cancelled", REMOVED: "removed", FAILED: "failed", ERROR: "error",
+  };
+  const ACTIVE = new Set([PHASE.COLLECT, PHASE.QUEUED, PHASE.FOLDER, PHASE.SYNC, PHASE.DOWNLOAD]);
   // Сбор, сверка и скачивание сообщают о ходе постоянно. Если такой этап давно не обновлялся,
   // его прервали (перезапуск расширения или браузера, закрытая вкладка) — он больше не идёт.
   const STALE_MS = 10 * 60 * 1000;
   const isActive = (s) => !!s && ACTIVE.has(s.phase) &&
-    (!["collect", "sync", "download"].includes(s.phase) || Date.now() - (s.at || 0) < STALE_MS);
+    (![PHASE.COLLECT, PHASE.SYNC, PHASE.DOWNLOAD].includes(s.phase) || Date.now() - (s.at || 0) < STALE_MS);
 
   const isPinterestHost = (host) => /(^|\.)pinterest\.[a-z.]+$/.test(host);
 
@@ -50,6 +72,7 @@ self.PBD = (() => {
   // Настройки (вкладка «Настройки» страницы загрузок) — в chrome.storage.local под ключом "settings".
   // Хранятся только изменённые значения; остальное берётся отсюда.
   const DEFAULTS = {
+    language: "auto",     // язык браузера или код словаря
     parallel: 6,          // файлов доски одновременно
     numbering: true,      // номер пина в начале имени файла
     order: "old",         // порядок номеров: "old" — от старых пинов к новым, "board" — как на доске (0001 — самый новый)
@@ -80,6 +103,17 @@ self.PBD = (() => {
     }
   }
 
+  // Одна блокировка для всех окон, включая всплывающее окно расширения.
+  function saveSetting(name, value) {
+    return navigator.locks.request("pinboard-settings", async () => {
+      if (!name) return chrome.storage.local.remove("settings");
+      const { settings = {} } = await chrome.storage.local.get("settings");
+      const next = { ...settings, [name]: value };
+      if (value === DEFAULTS[name]) delete next[name];
+      await chrome.storage.local.set({ settings: next });
+    });
+  }
+
   // Тема страниц расширения: data-theme="light"/"dark" перебивает системную, без атрибута — как в системе.
   function applyTheme(theme) {
     const r = document.documentElement;
@@ -93,6 +127,7 @@ self.PBD = (() => {
     });
   }
 
-  return { RESERVED, ACTIVE, isActive, isPinterestHost, pathParts, isBoardPath, isProfilePath, boardKey, safeName,
-    DEFAULTS, MAX_PARALLEL, withDefaults, getSettings, applyTheme, watchTheme };
+  return { i18n: self.PBD?.i18n, message, failure, errorState, saveSetting, PARTIAL_SHARE, COLLECT_TIMEOUT_MS, pinLink, JOB_PREFIX, jobKey, getJob, setJob, PHASE,
+    ACTIVE, isActive, isPinterestHost, pathParts, isBoardPath, isProfilePath, boardKey, safeName,
+    DEFAULTS, withDefaults, getSettings, applyTheme, watchTheme };
 })();

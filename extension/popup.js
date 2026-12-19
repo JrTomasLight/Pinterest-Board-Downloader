@@ -1,6 +1,13 @@
 const $ = (id) => document.getElementById(id);
 
+const { t, bind, collect, text } = PBD.i18n;
+PBD.i18n.initPage();
 let tab = null;
+let lastStatus;
+PBD.i18n.onChange(() => {
+  render(lastStatus);
+  showUpdate();
+});
 
 // что открыто во вкладке: "pin", "board" или null
 function pageKind(url) {
@@ -10,22 +17,27 @@ function pageKind(url) {
     return null; // не ссылка
   }
   const p = PBD.pathParts(url);
+  if (!p) return null;
   if (p[0] === "pin" && p[1]) return "pin";
   return PBD.isBoardPath(p) ? "board" : null;
 }
 
 let statusTimer;
 function render(status) {
+  lastStatus = status;
   clearTimeout(statusTimer);
   status = status || {};
-  if (status.text && !status.done && !status.error) {
-    const left = (status.at || 0) + 4 * 60 * 1000 - Date.now();
-    if (left <= 0) status = { error: "Pinterest долго не отвечает. Попробуйте ещё раз." };
-    else statusTimer = setTimeout(() => render(status), left);
+  // У этапа details поле done — число, у прежнего статуса завершения — true.
+  let busy = !status.error && (status.phase === PBD.PHASE.COLLECT || (!!status.text && !status.done));
+  if (busy) {
+    const left = (status.at || 0) + PBD.COLLECT_TIMEOUT_MS - Date.now();
+    if (left <= 0) {
+      status = { error: PBD.message("popup.timeout") };
+      busy = false;
+    } else statusTimer = setTimeout(() => render(status), left);
   }
-  const busy = !!status.text && !status.done && !status.error;
-  $("collecting").textContent = status.text || "";
-  $("error").textContent = status.error || "";
+  $("collecting").textContent = busy ? collect(status) : status.code || status.text ? text(status) : "";
+  $("error").textContent = status.error ? text(status.error) : "";
   $("go").disabled = busy;
   $("paste").disabled = busy;
 }
@@ -35,13 +47,13 @@ async function load() {
   const kind = tab && pageKind(tab.url);
   if (kind) {
     $("go").hidden = false;
-    $("go").textContent = kind === "pin" ? "Скачать этот пин" : "Скачать эту доску";
+    bind($("go"), PBD.message(kind === "pin" ? "action.pin" : "popup.board"));
   } else {
-    $("hint").textContent = "Откройте доску или пин на Pinterest, или вставьте ссылку ниже.";
+    bind($("hint"), PBD.message("popup.hint"));
   }
   const { status } = await chrome.storage.local.get("status");
   // старое сообщение о завершении не показываем
-  render(status && (status.done || status.error) ? null : status);
+  render(status && (status.done === true || status.error) ? null : status);
   if (!kind) $("url").focus();
 }
 
@@ -50,7 +62,7 @@ chrome.storage.onChanged.addListener((ch, area) => {
 });
 
 function start(url) {
-  render({ text: "Ищу пины…", at: Date.now() });
+  render({ phase: PBD.PHASE.COLLECT, stage: "start", at: Date.now() });
   chrome.runtime.sendMessage({ type: "download", url, tabId: tab && tab.id });
 }
 
@@ -59,7 +71,7 @@ $("form").addEventListener("submit", (e) => {
   e.preventDefault();
   const url = $("url").value.trim();
   if (!url) {
-    render({ error: "Вставьте ссылку на пин или доску." });
+    render({ error: PBD.message("error.emptyLink") });
     return;
   }
   start(url);
@@ -72,18 +84,18 @@ $("settings").addEventListener("click", async () => {
   chrome.runtime.sendMessage({ type: "open" });
 });
 PBD.watchTheme();
-$("ver").textContent = "v" + chrome.runtime.getManifest().version;
-$("repo").href = "https://github.com/JrTomasLight/Pinterest-Board-Downloader";
+$("ver").textContent = "v" + currentVersion();
+$("repo").href = UPDATE_REPO_URL;
 
 // плашка о новой версии — по нажатию открывается вкладка загрузок с кнопкой «Обновить»
 async function showUpdate() {
   const { update: u } = await chrome.storage.local.get("update");
-  const on = u && u.version && compareVersions(u.version, chrome.runtime.getManifest().version) > 0;
+  const on = u && u.version && compareVersions(u.version, currentVersion()) > 0;
   $("upd").hidden = !on;
   if (on) {
-    $("upd").textContent = `Доступна версия ${u.version} — обновить`;
+    $("upd").textContent = t("popup.update", u);
     const small = document.createElement("small");
-    small.textContent = "Откроется вкладка загрузок, обновление займёт несколько секунд";
+    small.textContent = t("popup.updateHint");
     $("upd").append(small);
   }
 }
